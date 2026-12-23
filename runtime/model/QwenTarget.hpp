@@ -793,8 +793,10 @@ protected:
         if (streams && at) ops::MoE::addResident(steps[at].graph, steps[at].ffn, *ffn, *steps[at].moe);
         layers.addPrefillExperts(steps[at], index);
       }
-      // Leave space for display work between long prefill layers on Apple7/8.
-      if (operators_.calibration().simdgroupMma && index + 1 < range.end) steps.front().graph.split();
+      // Leave space for display work between long prefill layers on Apple7/8;
+      // decode steps stay in one command buffer instead of committing per layer.
+      if (operators_.calibration().simdgroupMma && !steps.front().decode && index + 1 < range.end)
+        steps.front().graph.split();
     }
     std::vector<metal::MetalBuffer> outputs;
     if (range.end != geometry_.layers) return outputs;
