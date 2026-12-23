@@ -526,17 +526,17 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
     addGguf(graph, rotated, plain, plan, gate);
     return;
   }
-  if (segments.size() > kFusedSegments) {
+  const LinearTile tile = plan.configuration().tile;
+  if (segments.size() > kFusedSegments && !(tile == LinearTile::GgufRegister && mma())) {
     // A fused dispatch runs up to three segments (GgufDecodeFusedParams): a projection of more (Muse Glimmer's
     // attention input of queries, gates, keys and values of four types) runs its segments three at a time, each view
     // (Projection::segmentView) its tile's dispatches over its own columns at the plan, the rest reading the input
     // the first one prepares, the register tile's table or the int8 prefill tile's codes. A gate/up pair takes single
     // tensors (Linear::addPlan), so the parts take no gate.
-    const LinearTile tile = plan.configuration().tile;
     LinearBuffers part = b;
     for (size_t first = 0; first < segments.size(); first += kFusedSegments) {
       addGguf(graph, part, p.segmentView(first, kFusedSegments), plan, nullptr);
-      if (tile == LinearTile::GgufRegister) part.prepared = {b.input, LinearInput::Table16};
+      if (tile == LinearTile::GgufRegister) part.prepared = {b.input, plan.table()};
       if (tile == LinearTile::GgufPrefillInt8) part.prepared = {b.input, LinearInput::Int8};
     }
     return;
@@ -869,7 +869,7 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
   if (config.oneGateUpPass) {
     const std::vector<QuantizedSegment> &gates = gate->blocks().segments;
     if (!mma() || segments.size() != 1 || gates.size() != 1 ||
-        gates.front().formatId != segments.front().formatId)
+        gates.front().kernelFormat() != segments.front().kernelFormat())
       throw std::invalid_argument("a one-pass register gate/up takes single tensors of one format on Apple7/8");
     const QuantizedSegment &g = gates.front(), &u = segments.front();
     graph.add(prefix + u.name() + suffix + "_gu",
@@ -893,28 +893,44 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
   // The fused kernel writes bf16, as the staged tile's: fp32 rows of several
   // tensors run each tensor's own fp32 dispatch.
   if (segments.size() > 1 && plan.destination() == FloatOutput::BFloat16) {
+    if (mma()) {
+      // Apple7/8 have no run-time-format fused kernel
+      // (kernels/decode/linear_gguf_sgmatrix.metal). Group segments that share
+      // a kernel format (up to kFusedSegments each) into that format's fused
+      // kernel so small same-format segments (e.g. k+v in mixed-quant QKV)
+      // still share one dispatch; singleton formats run their own dispatch,
+      // their counters and partials apart by column.
+      const auto emitFusedGroup = [&](const SegmentOrder &group) {
+        if (group.size() == 1) {
+          tensor(*group.front(), 'a', b.output, b.output);
+          return;
+        }
+        uint32_t groupCols = 0;
+        for (const QuantizedSegment *s : group) groupCols += s->outputSize;
+        metal::BufferList groupBindings{b.scratch.input, b.scratch.sums};
+        const GgufDecodeFusedParams params = decodeFusedSegments(plan, group, groupBindings);
+        groupBindings.insert(groupBindings.end(), {b.output, partials, counters});
+        graph.add(prefix + group.front()->name() + suffix + "_fused", std::move(groupBindings), params,
+                  {groupCols / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
+      };
+      std::vector<bool> emitted(segments.size(), false);
+      for (size_t i = 0; i < segments.size(); ++i) {
+        if (emitted[i]) continue;
+        SegmentOrder group;
+        const uint32_t fmt = segments[i].kernelFormat();
+        for (size_t j = i; j < segments.size() && group.size() < kFusedSegments; ++j) {
+          if (!emitted[j] && segments[j].kernelFormat() == fmt) {
+            emitted[j] = true;
+            group.push_back(&segments[j]);
+          }
+        }
+        emitFusedGroup(group);
+      }
+      return;
+    }
     SegmentOrder order;
     for (const QuantizedSegment &s : segments) order.push_back(&s);
     metal::BufferList bindings{b.scratch.input, b.scratch.sums};
-    if (mma()) {
-      // Apple7/8 have no run-time-format fused kernel
-      // (kernels/decode/linear_gguf_sgmatrix.metal). Segments of one format
-      // run that format's fused kernel; others as dispatches of their own,
-      // their counters and partials apart by column.
-      const bool oneFormat = segments.size() <= kFusedSegments &&
-                             std::all_of(segments.begin(), segments.end(), [&](const QuantizedSegment &s) {
-                               return s.formatId == segments.front().formatId;
-                             });
-      if (!oneFormat) {
-        for (const QuantizedSegment &s : segments) tensor(s, 'a', b.output, b.output);
-        return;
-      }
-      const GgufDecodeFusedParams params = decodeFusedSegments(plan, order, bindings);
-      bindings.insert(bindings.end(), {b.output, partials, counters});
-      graph.add(prefix + segments.front().name() + suffix + "_fused", std::move(bindings), params, grid,
-                {GGUF_REGISTER_THREADS, 1, 1});
-      return;
-    }
     const GgufDecodeFusedParams params = decodeFusedSegments(plan, order, bindings);
     bindings.insert(bindings.end(), {b.output, partials, counters});
     graph.add("gguf_decode_sg_fused" + suffix, std::move(bindings), params, grid, {GGUF_REGISTER_THREADS, 1, 1});
@@ -985,7 +1001,7 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
         w.matrix.inputSize % interval == 0 &&
         s.outputSize / GGUF_COLUMN_COLUMNS < calibration_.cores) {
       graph.add("gguf_column_l_ordered", {b.input, s.plane0, s.plane1Slot(), s.meta, b.output},
-                GgufColumnParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.formatId, 1},
+                GgufColumnParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.kernelFormat(), 1},
                 {s.outputSize / GGUF_COLUMN_ORDERED_COLUMNS, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
       specializeFormats(graph, std::array{&s});
       continue;

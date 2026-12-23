@@ -279,7 +279,7 @@ LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind ste
         unit.affine ? splitsFor(kApple7AffineRegisterLaw, n, k, GGUF_TABLE16_ROWS, unit.weightBits16, cores,
                                 Passes::Two)
                           .splits
-                    : splitsFor(p.registerSplits, n, k, w.rows, unit.weightBits16, cores).splits;
+                    : splitsFor(p.registerSplits, onePassPair ? 2 * n : n, k, w.rows, unit.weightBits16, cores).splits;
     return {.tile = LinearTile::GgufRegister, .splits = splits, .oneGateUpPass = onePassPair, .fp32Table = true};
   }
   if (unit.registerTakes &&
@@ -443,7 +443,7 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
     const std::vector<QuantizedSegment> &up = projections[0]->blocks().segments,
                                         &gate = projections[1]->blocks().segments;
     unit.oneFormat = up.size() == 1 && gate.size() == 1 && !up.front().isFloat() &&
-                     up.front().formatId == gate.front().formatId;
+                     up.front().kernelFormat() == gate.front().kernelFormat();
   }
   return unit;
 }
