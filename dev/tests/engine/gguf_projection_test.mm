@@ -3388,7 +3388,7 @@ void uniformQ4K(MetalBackend &backend, const Linear &linear) {
   }
   // ANE split: the GPU reads the leading inputs of the down projection.
   const LinearWorkload work{{N, K / 2}, 37, LinearEpilogue::Residual};
-  const auto plan = Linear::plan(work, {.tile = LinearTile::GgufPrefill}, FloatOutput::BFloat16);
+  const auto plan = Linear::plan(work, config(linear, LinearTile::GgufPrefill, 1), FloatOutput::BFloat16);
   const auto input = storageRows(x, K / 2, work.rows, plan.storageRows());
   const auto aux = storageRows(residuals(work.rows, N), N, work.rows, plan.storageRows());
   const auto leading = [&](const Tensor &t) {
@@ -3573,14 +3573,7 @@ int main(int argc, char **argv) {
         for (const uint32_t K : {384u, 640u, 896u})
           decodeTile(backend, linear, LinearTile::GgufMatrix, false, K, groups128);
       }
-      // Apple7/8 load Q4_K as stored (MuseGlimmer.cpp tries no compaction
-      // there): their register, staged and prefill tiles have no q4ku form.
-      if (wants("uniform") && testedFormat(Q4K)) {
-        if (backend.capabilities().isApple7Or8())
-          std::cout << "uniform Q4_K: skipped, Apple7/8 load Q4_K as stored\n";
-        else
-          uniformQ4K(backend, linear);
-      }
+      if (wants("uniform") && testedFormat(Q4K)) uniformQ4K(backend, linear);
       if (wants("gather")) {
         tokenGather(backend);
         stagedGather(backend);

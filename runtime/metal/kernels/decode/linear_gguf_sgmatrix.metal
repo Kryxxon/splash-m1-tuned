@@ -97,30 +97,9 @@ template <class F, bool F32 = false> struct Shape {
   static_assert(2 * CG % MinChains == 0, "a min term's chains lie in one span");
 };
 template <class F> using Coef = metal::conditional_t<Shape<F>::HasMin != 0, float2, float>;
-// Whether the F32 loops interleave the MMA chains of a simdgroup's two column fragments at L lanes: at two lanes every
-// format, at other counts those of one chain per 32 inputs and one weight plane. With a second plane (Q5_K's fifth
-// bits) three interleaved lanes ran slower: Q5_K 17408x5120 took 0.725 ms instead of 0.709 at 24 rows on an M1 Max.
-template <class F, uint L>
-constant constexpr bool kInterleaveColumns = L == 2 || (Shape<F, true>::CG == 1 && F::P1 == 0);
-// The coefficients of a threadgroup's simdgroups for one unit; the run-time-format kernels hold every format's in
-// storage of the largest size.
-template <class F, bool F32 = false> constant constexpr uint kCoefs = GGUF_TILE_COLUMNS * Shape<F, F32>::J;
-static_assert(GGUF_REGISTER_COLUMNS == 2 * 8, "a simdgroup's columns are its two 8-column MMA fragments");
-constant constexpr uint kCoefFloat2s = kCoefs<FmtQ4K>;
-#define GGUF_SG_COEF_BYTES(F, f) static_assert(kCoefs<F> * sizeof(Coef<F>) <= kCoefFloat2s * sizeof(float2), #f " coefficients fit");
-QUANT_REGISTER_FORMATS(GGUF_SG_COEF_BYTES)
-#undef GGUF_SG_COEF_BYTES
-
-// The type of the weight operand: bf16 on Apple9; on Apple7/8 half, which holds every other format's operands
-// exactly, or fp32 for bf16 values.
-template <class F, bool F32>
-using OperandType = metal::conditional_t<!F32, bfloat, metal::conditional_t<F::Kind == QuantFloat16, float, half>>;
-// The pair table's entries: as the operand, half for fp32 operands (no codebook format has them).
-template <class F, bool F32> using LutPair = vec<metal::conditional_t<F32, half, bfloat>, 2>;
-// The grids whose F32 instances read their magnitudes as half pairs from the pair table: entry e's four at lut[2e]
-// and lut[2e + 1], so the operand is a load instead of four byte-to-half conversions, and index(q) the entries of
-// pairs 0, 1 (x) and 2, 3 (y). On an M2 Max this takes 12-14% off the 27B's IQ3_S and IQ3_XXS projections at one
-// lane and 2-9% at two to four.
+// The grids whose F32 instances read their magnitudes as half4 vectors from the pair table: entry e holds
+// (m0, m1, m2 * 16, m3 * 16), pre-scaled for odd pairs (Table16F holds odd pairs at 1/16) so a chunk decodes via
+// two 64-bit threadgroup loads and bitwise sign XOR with no inner multiply or select.
 template <uint Id> struct HalfGridOf { static constexpr constant uint Entries = 0; };
 template <> struct HalfGridOf<GGUF_FMT_IQ3S> {
   static constexpr constant uint Entries = 512;
@@ -133,23 +112,45 @@ template <> struct HalfGridOf<GGUF_FMT_IQ3XXS> {
   static uint2 index(uint q) { return uint2(q & 0xFF, (q >> 8) & 0xFF); }
 };
 template <class F> using HalfGrid = HalfGridOf<F::Id>;
-// The pair table's entries: a codebook's pairs, an F32 instance's half grid, or none.
+
+// The type of the weight operand: bf16 on Apple9; on Apple7/8 half, which holds every other format's operands
+// exactly, or fp32 for bf16 values.
+template <class F, bool F32>
+using OperandType = metal::conditional_t<!F32, bfloat, metal::conditional_t<F::Kind == QuantFloat16, float, half>>;
+// The pair table's entries: as the operand, half for fp32 operands (no codebook format has them); HalfGrid formats
+// pack four magnitudes (with odd pair pre-multiplied by 16) into one 8-byte-aligned half4 per grid entry.
+template <class F, bool F32> using LutPair = vec<metal::conditional_t<F32, half, bfloat>, 2>;
+template <class F, bool F32>
+using LutEntry = metal::conditional_t<F32 && HalfGrid<F>::Entries != 0, half4, LutPair<F, F32>>;
+// The pair table's entries: a codebook's pairs, an F32 instance's half4 grid, or none.
 template <class F, bool F32>
 constant constexpr uint kLutEntries = F::Kind == QuantCodebook ? kQuantPairTableEntries
-                                      : F32 && HalfGrid<F>::Entries ? 2 * HalfGrid<F>::Entries
+                                      : F32 && HalfGrid<F>::Entries ? HalfGrid<F>::Entries
                                                                     : 1;
-// Fills the pair table (quant_pair_table, or the half grid); called by all threads of the threadgroup.
+// Fills the pair table (quant_pair_table, or the pre-scaled half4 grid); called by all threads of the threadgroup.
 template <class F, bool F32, class T> inline void lut_table(threadgroup T *lut, uint thread_index, uint threads) {
   if constexpr (F32 && HalfGrid<F>::Entries) {
     for (uint e = thread_index; e < HalfGrid<F>::Entries; e += threads) {
       const uchar4 m = as_type<uchar4>(HalfGrid<F>::word(e));
-      lut[2 * e] = T(half(m[0]), half(m[1]));
-      lut[2 * e + 1] = T(half(m[2]), half(m[3]));
+      lut[e] = half4(half(m[0]), half(m[1]), half(m[2]) * 16.0h, half(m[3]) * 16.0h);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   } else {
     quant_pair_table<F>(lut, thread_index, threads);
   }
+}
+// Decodes all four half2 pairs of a HalfGrid chunk from two 64-bit half4 table loads and sign-bit XOR.
+// Every grid magnitude is strictly positive (1..15 for IQ3_S, 4..62 for IQ3_XXS) and exact in FP16 after * 16,
+// so flipping bit 15 matches select(v, -v) * (odd ? 16 : 1) bit for bit.
+template <class F>
+inline void half_grid_operands(uint ch, threadgroup const half4 *lut, thread half2 (&out)[4]) {
+  const uint2 e = HalfGrid<F>::index(ch);
+  const uint2 p0 = as_type<uint2>(lut[e.x]);
+  const uint2 p1 = as_type<uint2>(lut[e.y]);
+  out[0] = as_type<half2>(p0.x ^ (((ch >> 1) & 0x00008000u) | ((ch << 14) & 0x80000000u)));
+  out[1] = as_type<half2>(p0.y ^ (((ch >> 3) & 0x00008000u) | ((ch << 12) & 0x80000000u)));
+  out[2] = as_type<half2>(p1.x ^ (((ch >> 5) & 0x00008000u) | ((ch << 10) & 0x80000000u)));
+  out[3] = as_type<half2>(p1.y ^ (((ch >> 7) & 0x00008000u) | ((ch << 8) & 0x80000000u)));
 }
 // The activation operand: the table's bf16, or on Apple7/8 its fp32 (Table16F), which enters the MMA as it is.
 template <bool F32> using InputType = metal::conditional_t<F32, float, bfloat>;
@@ -174,11 +175,6 @@ inline vec<OperandType<F, true>, 2> operand_f32_value(typename F::Chunk ch, uint
   } else if constexpr (F::Kind == QuantFloat16) {
     static_assert(is_same_v<typename F::Value, bfloat>, "the register tile takes bf16 values only");
     return float2(as_type<bfloat2>(F::values(ch)[f]));
-  } else if constexpr (HalfGrid<F>::Entries != 0) {
-    const uint2 e = HalfGrid<F>::index(ch);
-    const uint s = F::signs(ch) >> (2 * f);
-    const half2 v = lut[2 * (f < 2 ? e.x : e.y) + (f & 1)];
-    return select(v, -v, bool2(s & 1u, s & 2u));
   } else {
     const uint2 g = F::grid(ch);
     const uchar4 m = as_type<uchar4>(f < 2 ? g.x : g.y);
@@ -280,9 +276,15 @@ struct IQ3XXSSignTable {
   static Payload load(device uchar *p0, device uchar *p1) { return F::load(p0, p1); }
   static Meta loadMeta(device uchar *m) { return F::loadMeta(m); }
   static Chunk chunk(Payload w, ushort c) {
-    const uint l = 7u * (c >> 1), h = 4u * (c & 1);
-    const uint s = ((uint(kQuantSigns7[(w.b >> l) & 127]) >> h) & 0xF) |
-                   ((uint(kQuantSigns7[(w.b >> (l + 14)) & 127]) >> h) & 0xF) << 4;
+    const uint l = 7u * (c >> 1);
+    uint s;
+    if (c & 1u) {
+      s = (uint(kQuantSigns7[(w.b >> l) & 127u]) >> 4) |
+          ((uint(kQuantSigns7[(w.b >> (l + 14u)) & 127u]) >> 4) << 4);
+    } else {
+      // Bits 0..3 of kQuantSigns7[idx] equal idx & 0xF (parity lives in bit 7).
+      s = ((w.b >> l) & 0xFu) | (((w.b >> (l + 14u)) & 0xFu) << 4);
+    }
     return ((w.a.x >> (8 * c)) & 0xFF) | ((w.a.y >> (8 * c)) & 0xFF) << 8 | s << 16 | (w.b >> 28) << 26;
   }
   static Chunk loadChunk(device uchar *p0, device uchar *p1, ushort c) { return chunk(F::load(p0, p1), c); }
@@ -304,6 +306,7 @@ template <> struct F32Format<FmtIQ3XXS> { typedef IQ3XXSSignTable type; };
 // their F32 chains per 32 inputs take nibble_operand too.
 template <class F> struct NibbleChunk { static constexpr constant bool value = false; };
 template <> struct NibbleChunk<FmtQ4K> { static constexpr constant bool value = true; };
+template <> struct NibbleChunk<FmtQ4KUniform> { static constexpr constant bool value = true; };
 template <> struct NibbleChunk<FmtQ41> { static constexpr constant bool value = true; };
 template <> struct NibbleChunk<ZeroAsMin<FmtQ40>> { static constexpr constant bool value = true; };
 template <> struct NibbleChunk<FmtAffine<4, 1>> { static constexpr constant bool value = true; };
@@ -322,6 +325,140 @@ template <> struct CenteredChunk<FmtQ3K> {
   static constexpr constant bool value = true;
   static constexpr constant float Scale = 8;
   static half2 operand(uint2 chunk, uint f) { return q3_operand(chunk, f); }
+};
+
+// Whether the F32 loops interleave the MMA chains of a simdgroup's two column fragments at L lanes: at one or two lanes
+// every 1-chain format (plenty of register headroom), and at three or four lanes single-plane formats (F::P1 == 0) so
+// two-plane formats (Q5_K, IQ3_XXS) keep their register footprint below Apple7's occupancy step.
+template <class F, uint L>
+constant constexpr bool kInterleaveColumns =
+    L == 2 || (Shape<F, true>::CG == 1 && (F::P1 == 0 || L == 1));
+// F32 formats that load their coefficients directly into registers without threadgroup coefs[] or K-loop barriers:
+// - HalfGrid (IQ3_S, IQ3_XXS): one half d per 256-input unit + 4-bit scale already in each chunk's bits 26..29;
+// - SpanChain (MLX affine G64/G128, PQ2_0): one meta word per 64/128-input span loaded directly per lane;
+// - FmtQ4KUniform: one fp32 (scale, -min) pair per 256-input unit loaded directly per lane.
+template <class F, bool F32>
+constant constexpr bool kDirectCoef =
+    F32 && (HalfGrid<F>::Entries != 0 || Shape<F, true>::SpanChain || is_same_v<F, FmtQ4KUniform>);
+// The coefficients of a threadgroup's simdgroups for one unit; direct-coef F32 formats allocate a dummy 1-element slot.
+template <class F, bool F32 = false>
+constant constexpr uint kCoefs = kDirectCoef<F, F32> ? 1 : GGUF_TILE_COLUMNS * Shape<F, F32>::J;
+static_assert(GGUF_REGISTER_COLUMNS == 2 * 8, "a simdgroup's columns are its two 8-column MMA fragments");
+constant constexpr uint kCoefFloat2s = kCoefs<FmtQ4K>;
+#define GGUF_SG_COEF_BYTES(F, f) static_assert(kCoefs<F> * sizeof(Coef<F>) <= kCoefFloat2s * sizeof(float2), #f " coefficients fit");
+QUANT_REGISTER_FORMATS(GGUF_SG_COEF_BYTES)
+#undef GGUF_SG_COEF_BYTES
+
+// Formats whose F::loadChunk is a single pure device uint load (no dependent ALU) so the next 32-input group's
+// weights can be prefetched into registers right before the current group's L*8 MMAs without stalling or increasing
+// peak live chunk registers (2 chunks live instead of cur[2][2]'s 4).
+template <class F> struct PureChunkLoad { static constexpr constant bool value = false; };
+template <> struct PureChunkLoad<FmtIQ3S> { static constexpr constant bool value = true; };
+template <> struct PureChunkLoad<FmtQ4K> { static constexpr constant bool value = true; };
+template <> struct PureChunkLoad<FmtQ4KUniform> { static constexpr constant bool value = true; };
+template <> struct PureChunkLoad<FmtQ41> { static constexpr constant bool value = true; };
+template <> struct PureChunkLoad<ZeroAsMin<FmtQ40>> { static constexpr constant bool value = true; };
+template <> struct PureChunkLoad<FmtAF4G32> { static constexpr constant bool value = true; };
+template <> struct PureChunkLoad<FmtAF4G64> { static constexpr constant bool value = true; };
+template <> struct PureChunkLoad<FmtAF4G128> { static constexpr constant bool value = true; };
+template <> struct PureChunkLoad<FmtIQ4XS> { static constexpr constant bool value = true; };
+template <> struct PureChunkLoad<FmtIQ4NL> { static constexpr constant bool value = true; };
+// IQ3_XXS separates its pure device Payload load (uint2 + uint) from kQuantSigns7 decoding so loads overlap MMAs.
+template <class F> struct RawPayloadPrefetch { static constexpr constant bool value = false; };
+template <> struct RawPayloadPrefetch<IQ3XXSSignTable> { static constexpr constant bool value = true; };
+template <class F, bool F32>
+constant constexpr bool kGroupPipeline = F32 && (PureChunkLoad<F>::value || RawPayloadPrefetch<F>::value);
+
+template <class F, bool F32> struct DirectMetaState { typedef uint type; };
+template <class F> struct DirectMetaState<F, true> {
+  typedef metal::conditional_t<
+      HalfGrid<F>::Entries != 0, float,
+      metal::conditional_t<is_same_v<F, FmtQ4KUniform>, float2,
+                           metal::conditional_t<Shape<F, true>::SpanChain, typename F::Meta, uint>>>
+      type;
+};
+
+// Weight-stream buffering shared by decode() and decode_fragment_paired():
+// - F32 + GroupPipe: holds only one 32-input group (2 chunks/payloads) and issues the next group's pure device
+//   loads right before the current group's L*8 MMAs (0 extra peak chunk regs vs cur[2][2]).
+// - F32 + !GroupPipe: loads one 64-input span at a time (stock Apple7/8 path for Q5_K/Q6_K/Q3_K/BF16).
+// - !F32 (Apple9): double-buffers spans cur[2][2] / nxt[2][2] (stock Apple9 path).
+template <class F, bool F32, bool GroupPipe> struct WeightStream;
+template <class F> struct WeightStream<F, true, true> {
+  typedef metal::conditional_t<RawPayloadPrefetch<F>::value, typename F::Payload, typename F::Chunk> Buf;
+  Buf grp[2];
+  inline void fetch(thread device uchar *(&p0)[2], thread device uchar *(&p1)[2], uint c) {
+#pragma unroll
+    for (uint nf = 0; nf < 2; ++nf) {
+      if constexpr (RawPayloadPrefetch<F>::value) grp[nf] = F::load(p0[nf], p1[nf]);
+      else grp[nf] = F::loadChunk(p0[nf], p1[nf], c);
+      p0[nf] += QUANT_TILE_ROWS * F::P0;
+      p1[nf] += QUANT_TILE_ROWS * F::P1;
+    }
+  }
+  inline void init(thread device uchar *(&p0)[2], thread device uchar *(&p1)[2], uint c, bool has_work) {
+    if (has_work) fetch(p0, p1, c);
+  }
+  inline typename F::Chunk chunk(uint nf, uint, uint c) const {
+    if constexpr (RawPayloadPrefetch<F>::value) return F::chunk(grp[nf], c);
+    else return grp[nf];
+  }
+  inline void before_span(thread device uchar *(&)[2], thread device uchar *(&)[2], uint, bool) {}
+  inline void after_decode(thread device uchar *(&p0)[2], thread device uchar *(&p1)[2], uint c, bool more_group) {
+    if (more_group) fetch(p0, p1, c);
+  }
+  inline void after_span(thread device uchar *(&)[2], thread device uchar *(&)[2], uint, bool) {}
+};
+template <class F> struct WeightStream<F, true, false> {
+  typename F::Chunk cur[2][2];
+  inline void load(thread device uchar *(&p0)[2], thread device uchar *(&p1)[2], uint c) {
+#pragma unroll
+    for (uint nf = 0; nf < 2; ++nf) {
+      cur[nf][0] = F::loadChunk(p0[nf], p1[nf], c);
+      cur[nf][1] = F::loadChunk(p0[nf] + QUANT_TILE_ROWS * F::P0, p1[nf] + QUANT_TILE_ROWS * F::P1, c);
+    }
+  }
+  inline void init(thread device uchar *(&p0)[2], thread device uchar *(&p1)[2], uint c, bool) { load(p0, p1, c); }
+  inline typename F::Chunk chunk(uint nf, uint q, uint) const { return cur[nf][q]; }
+  inline void before_span(thread device uchar *(&p0)[2], thread device uchar *(&p1)[2], uint, bool) {
+#pragma unroll
+    for (uint nf = 0; nf < 2; ++nf) {
+      p0[nf] += 2 * QUANT_TILE_ROWS * F::P0;
+      p1[nf] += 2 * QUANT_TILE_ROWS * F::P1;
+    }
+  }
+  inline void after_decode(thread device uchar *(&)[2], thread device uchar *(&)[2], uint, bool) {}
+  inline void after_span(thread device uchar *(&p0)[2], thread device uchar *(&p1)[2], uint c, bool more) {
+    if (more) load(p0, p1, c);
+  }
+};
+template <class F> struct WeightStream<F, false, false> {
+  typename F::Chunk cur[2][2], nxt[2][2];
+  inline void load(thread device uchar *(&p0)[2], thread device uchar *(&p1)[2], uint c,
+                   thread typename F::Chunk (&dst)[2][2]) {
+#pragma unroll
+    for (uint nf = 0; nf < 2; ++nf) {
+      dst[nf][0] = F::loadChunk(p0[nf], p1[nf], c);
+      dst[nf][1] = F::loadChunk(p0[nf] + QUANT_TILE_ROWS * F::P0, p1[nf] + QUANT_TILE_ROWS * F::P1, c);
+    }
+  }
+  inline void init(thread device uchar *(&p0)[2], thread device uchar *(&p1)[2], uint c, bool) { load(p0, p1, c, cur); }
+  inline typename F::Chunk chunk(uint nf, uint q, uint) const { return cur[nf][q]; }
+  inline void before_span(thread device uchar *(&p0)[2], thread device uchar *(&p1)[2], uint c, bool more) {
+#pragma unroll
+    for (uint nf = 0; nf < 2; ++nf) {
+      p0[nf] += 2 * QUANT_TILE_ROWS * F::P0;
+      p1[nf] += 2 * QUANT_TILE_ROWS * F::P1;
+    }
+    if (more) load(p0, p1, c, nxt);
+  }
+  inline void after_decode(thread device uchar *(&)[2], thread device uchar *(&)[2], uint, bool) {}
+  inline void after_span(thread device uchar *(&)[2], thread device uchar *(&)[2], uint, bool more) {
+    if (more) {
+#pragma unroll
+      for (uint nf = 0; nf < 2; ++nf) cur[nf][0] = nxt[nf][0], cur[nf][1] = nxt[nf][1];
+    }
+  }
 };
 
 // The exact bf16 operand of pair f of a chunk.
@@ -402,11 +539,13 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
                    device uchar *w1, device uchar *meta, device bfloat *out,
                    device coherent(device) float *partials, device atomic_uint *counters,
                    device const bfloat *aux, const GgufDecodeParams p, uint epilogue, uint2 tg, uint tid, uint sg,
-                   uint lane, threadgroup const LutPair<F, F32> *lut, threadgroup Coef<F> *coefs,
+                   uint lane, threadgroup const LutEntry<F, F32> *lut, threadgroup Coef<F> *coefs,
                    threadgroup uint *arrival) {
   typedef Shape<F, F32> S;
   typedef Coef<F> C;
   constexpr uint FG = 4 / S::CG;  // fragments per chain
+  constexpr bool DirectCoef = kDirectCoef<F, F32>;
+  constexpr bool GroupPipe = kGroupPipeline<F, F32>;
   const uint K = p.input_size, spans = K / GGUF_TABLE16_SPAN_INPUTS, groups = K / 32, splits = p.splits;
   const ulong tileSums = table16_sums_per_tile(K);
   const uint units = spans / S::UnitSpans;
@@ -417,6 +556,7 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
              plane_row = base % QUANT_TILE_ROWS;
   constexpr uint NC = GGUF_REGISTER_COLUMNS;
   threadgroup C *cu = coefs + sg * NC * S::J;
+  if constexpr (DirectCoef) static_cast<void>(cu);
 
   // Weight streams: lane c reads chunk c of each group; a span's two groups
   // of one column are a plane tile of payloads apart.
@@ -428,17 +568,6 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
     p0[nf] = w0 + at * F::P0;
     p1[nf] = w1 + at * F::P1;
   }
-  // Apple7/8 load each span's chunks as it starts: without the next span's in
-  // flight more simdgroups fit a core, 3-5% faster at one to four lanes on
-  // an M1 Max.
-  typename F::Chunk cur[2][2], nxt[2][2];
-  const auto load = [&](thread typename F::Chunk (&ch)[2][2]) __attribute__((always_inline)) {
-#pragma unroll
-    for (uint nf = 0; nf < 2; ++nf) {
-      ch[nf][0] = F::loadChunk(p0[nf], p1[nf], c);
-      ch[nf][1] = F::loadChunk(p0[nf] + QUANT_TILE_ROWS * F::P0, p1[nf] + QUANT_TILE_ROWS * F::P1, c);
-    }
-  };
   typedef TableElem<F32> T;
   device const vec<T, 8> *xt =
       reinterpret_cast<device const vec<T, 8> *>(table + ulong(first) * GGUF_TABLE16_SPAN_VALUES);
@@ -512,52 +641,68 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
       }
     }
   } else {
-  load(cur);
+  WeightStream<F, F32, GroupPipe> stream;
+  stream.init(p0, p1, c, u0 < u1);
   for (uint u = u0; u < u1; ++u) {
-    // This unit's coefficients for the simdgroup's NC columns, each decoded
-    // once. Every source load is issued before the first decode waits for one,
-    // which takes up to 8% off the zero-point formats of 16-input scales (16
-    // coefficients per column and unit).
-    // The F32 span chains read one coefficient per span, every other one of the unit's, and decode those alone: on an
-    // M2 Max, 2.4-2.8% off MLX 4-bit's 27B projections at one lane and 0.7-1.6% at two to four.
-    constexpr uint JS = F32 && S::SpanChain ? 2 : 1;
-    constexpr uint I = (NC * S::J / JS + 31) / 32;
-    CoefSource<F> src[I];
+    typename DirectMetaState<F, F32>::type direct_m[2];
+    if constexpr (DirectCoef) {
+      const uint meta_units = groups / F::MetaGroups;
+      if constexpr (HalfGrid<F>::Entries != 0) {
 #pragma unroll
-    for (uint i = 0; i < I; ++i) {
-      const uint e = lane + 32 * i;
-      if (e < NC * S::J / JS)
-        src[i] = coefficient_source<F, F32>(w0, w1, meta, plane_tile, groups, plane_row + e % NC, u, JS * (e / NC));
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint nf = 0; nf < 2; ++nf) {
+          const ulong ma = (ulong(plane_tile) * meta_units + u) * QUANT_TILE_ROWS + plane_row + nf * 8 + fm;
+          const float d = float(as_type<half>(F::loadMeta(meta + ma * F::MetaBytes)));
+          direct_m[nf] = F::Id == GGUF_FMT_IQ3XXS ? d * 0.25f : d;
+        }
+      } else if constexpr (is_same_v<F, FmtQ4KUniform>) {
 #pragma unroll
-    for (uint i = 0; i < I; ++i) {
-      const uint e = lane + 32 * i;
-      if (e < NC * S::J / JS) {
-        C k = coefficient<F, F32>(src[i], u, JS * (e / NC));
-        // The F32 per-32 nibble chains' epilogue factors, 64 s and m - 64 s (code = 64 (operand - 1)), once per
-        // coefficient rather than per chain: on an M2 Max, 1-2% off Q4_K's, Q4_0's and Q5_K's 27B projections at one to
-        // three lanes (Q4_K and Q4_0 0.3% more at four).
-        if constexpr (F32 && NibbleChunk<F>::value) k = float2(64 * k.x, fma(64.0f, k.x, k.y));
-        // The centered chains' Scale s.
-        if constexpr (F32 && CenteredChunk<F>::value) k = CenteredChunk<F>::Scale * k;
-        if constexpr (F32) cu[JS * (e / NC) * NC + e % NC] = k;
-        else cu[e] = k;
+        for (uint nf = 0; nf < 2; ++nf) {
+          const ulong ma = (ulong(plane_tile) * meta_units + u) * QUANT_TILE_ROWS + plane_row + nf * 8 + fm;
+          const float2 hdr = F::loadMeta(meta + ma * F::MetaBytes);
+          direct_m[nf] = float2(64.0f * hdr.x, fma(64.0f, hdr.x, fma(-128.0f, hdr.x, hdr.y)));
+        }
       }
+    } else {
+      static_cast<void>(direct_m);
+      // This unit's coefficients for the simdgroup's NC columns, each decoded
+      // once. Every source load is issued before the first decode waits for one,
+      // which takes up to 8% off the zero-point formats of 16-input scales (16
+      // coefficients per column and unit).
+      constexpr uint JS = F32 && S::SpanChain ? 2 : 1;
+      constexpr uint I = (NC * S::J / JS + 31) / 32;
+      CoefSource<F> src[I];
+#pragma unroll
+      for (uint i = 0; i < I; ++i) {
+        const uint e = lane + 32 * i;
+        if (e < NC * S::J / JS)
+          src[i] = coefficient_source<F, F32>(w0, w1, meta, plane_tile, groups, plane_row + e % NC, u, JS * (e / NC));
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+      for (uint i = 0; i < I; ++i) {
+        const uint e = lane + 32 * i;
+        if (e < NC * S::J / JS) {
+          C k = coefficient<F, F32>(src[i], u, JS * (e / NC));
+          // The F32 per-32 nibble chains' epilogue factors, 64 s and m - 64 s (code = 64 (operand - 1)), once per
+          // coefficient rather than per chain: on an M2 Max, 1-2% off Q4_K's, Q4_0's and Q5_K's 27B projections at one to
+          // three lanes (Q4_K and Q4_0 0.3% more at four).
+          if constexpr (F32 && NibbleChunk<F>::value) k = float2(64 * k.x, fma(64.0f, k.x, k.y));
+          // The centered chains' Scale s.
+          if constexpr (F32 && CenteredChunk<F>::value) k = CenteredChunk<F>::Scale * k;
+          if constexpr (F32) cu[JS * (e / NC) * NC + e % NC] = k;
+          else cu[e] = k;
+        }
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
     for (uint us = 0; us < S::UnitSpans; ++us) {
       const bool more = us + 1 < S::UnitSpans || u + 1 < u1;
-#pragma unroll
-      for (uint nf = 0; nf < 2; ++nf) {
-        p0[nf] += 2 * QUANT_TILE_ROWS * F::P0;
-        p1[nf] += 2 * QUANT_TILE_ROWS * F::P1;
-      }
-      if constexpr (!F32) {
-        if (more) load(nxt);
-      }
+      stream.before_span(p0, p1, c, more);
       if constexpr (F32 && S::SpanChain) {
+        static_assert(DirectCoef && (F::MetaGroups == 2 || F::MetaGroups == 4),
+                      "F32 SpanChain loads 64/128-input affine meta directly per lane");
+        const uint meta_units = groups / F::MetaGroups;
         float2 dot[L][2];
 #pragma unroll
         for (uint r = 0; r < L; ++r) dot[r][0] = dot[r][1] = float2(0);
@@ -565,12 +710,23 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
         for (uint q = 0; q < 2; ++q) {
           vec<OperandType<F, F32>, 2> a[2][4];
 #pragma unroll
-          for (uint nf = 0; nf < 2; ++nf)
+          for (uint nf = 0; nf < 2; ++nf) {
+            const typename F::Chunk ch = stream.chunk(nf, q, c);
 #pragma unroll
             for (uint f = 0; f < 4; ++f) {
-              if constexpr (NibbleSpan<F>::value) a[nf][f] = nibble_subnormal(cur[nf][q], f);
-              else a[nf][f] = operand_f32<F>(cur[nf][q], f, lut);
+              if constexpr (NibbleSpan<F>::value) a[nf][f] = nibble_subnormal(ch, f);
+              else a[nf][f] = operand_f32<F>(ch, f, lut);
             }
+          }
+          stream.after_decode(p0, p1, c, q == 0 || more);
+          if (q == 0 && (us % (F::MetaGroups / 2) == 0)) {
+            const uint mu = (u * 2 * S::UnitSpans + us * 2) / F::MetaGroups;
+#pragma unroll
+            for (uint nf = 0; nf < 2; ++nf) {
+              const ulong ma = (ulong(plane_tile) * meta_units + mu) * QUANT_TILE_ROWS + plane_row + nf * 8 + fm;
+              direct_m[nf] = F::loadMeta(meta + ma * F::MetaBytes);
+            }
+          }
 #pragma unroll
           for (uint r = 0; r < L; ++r) {
             const vec<T, 8> bq = xt[ulong(r) * K + (8 * q + fm) * 4 + c];
@@ -582,23 +738,29 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
             }
           }
         }
-        C cs[2];
+        float sc[2], mn[2];
 #pragma unroll
-        for (uint nf = 0; nf < 2; ++nf) cs[nf] = cu[us * 2 * NC + nf * 8 + fm];
+        for (uint nf = 0; nf < 2; ++nf) {
+          const QuantCoef k = F::coef(direct_m[nf], 0);
+          if constexpr (NibbleSpan<F>::value) {
+            sc[nf] = 16777216.0f * k.s.x;
+            mn[nf] = k.m.x;
+          } else if constexpr (S::Wide) {
+            sc[nf] = k.s.x;
+            mn[nf] = k.m.x;
+          } else {
+            sc[nf] = k.s.x;
+            mn[nf] = fma(-128.0f, k.s.x, k.m.x);
+          }
+        }
 #pragma unroll
         for (uint r = 0; r < L; ++r) {
           device const float *rs = s32 + ulong(r) * tileSums + fn;
           const float2 sum = *(device const float2 *)rs + *(device const float2 *)(rs + 8);
 #pragma unroll
           for (uint nf = 0; nf < 2; ++nf) {
-            if constexpr (NibbleSpan<F>::value) {
-              // code = 2^24 operand, and cs is (s, m - 128 s): s code + m = 2^24 s operand + m.
-              acc[r][nf] = fma(dot[r][nf], 16777216.0f * cs[nf].x, acc[r][nf]);
-              acc[r][nf] = fma(sum, fma(128.0f, cs[nf].x, cs[nf].y), acc[r][nf]);
-            } else {
-              acc[r][nf] = fma(dot[r][nf], cs[nf].x, acc[r][nf]);
-              acc[r][nf] = fma(sum, cs[nf].y, acc[r][nf]);
-            }
+            acc[r][nf] = fma(dot[r][nf], sc[nf], acc[r][nf]);
+            acc[r][nf] = fma(sum, mn[nf], acc[r][nf]);
           }
         }
       } else
@@ -612,16 +774,27 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
         C cs[S::CG][2];
 #pragma unroll
         for (uint nf = 0; nf < 2; ++nf) {
+          const typename F::Chunk ch = stream.chunk(nf, q, c);
+          if constexpr (F32 && HalfGrid<F>::Entries != 0) {
+            half_grid_operands<F>(ch, lut, a[nf]);
+            cs[0][nf] = direct_m[nf] * float(int(((ch >> 25) & 0x1Eu) | 1u));
+          } else {
 #pragma unroll
-          for (uint f = 0; f < 4; ++f) {
-            if constexpr (nibbles) a[nf][f] = nibble_operand(cur[nf][q], f);
-            else if constexpr (centered) a[nf][f] = CenteredChunk<F>::operand(cur[nf][q], f);
-            else if constexpr (F32) a[nf][f] = operand_f32<F>(cur[nf][q], f, lut);
-            else a[nf][f] = operand<F>(cur[nf][q], f, lut);
+            for (uint f = 0; f < 4; ++f) {
+              if constexpr (nibbles) a[nf][f] = nibble_operand(ch, f);
+              else if constexpr (centered) a[nf][f] = CenteredChunk<F>::operand(ch, f);
+              else if constexpr (F32) a[nf][f] = operand_f32<F>(ch, f, lut);
+              else a[nf][f] = operand<F>(ch, f, lut);
+            }
+            if constexpr (F32 && is_same_v<F, FmtQ4KUniform>) {
+              cs[0][nf] = direct_m[nf];
+            } else {
+#pragma unroll
+              for (uint h = 0; h < S::CG; ++h) cs[h][nf] = cu[((us * 2 + q) * S::CG + h) / S::CPG * NC + nf * 8 + fm];
+            }
           }
-#pragma unroll
-          for (uint h = 0; h < S::CG; ++h) cs[h][nf] = cu[((us * 2 + q) * S::CG + h) / S::CPG * NC + nf * 8 + fm];
         }
+        stream.after_decode(p0, p1, c, q == 0 || more);
         // Whether this 32-input group of the table closes a term's inputs, a coefficient group or its span.
         const bool closes = ((us * 2 + q) * S::CG + S::CG) % S::MinChains == 0;
 #pragma unroll
@@ -689,12 +862,7 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
       xt += GGUF_TABLE16_SPAN_VALUES / 8;
       seeds += GGUF_TABLE16_SPAN_SEEDS;
       s32 += GGUF_TABLE16_SPAN_SUMS;
-      if constexpr (F32) {
-        if (more) load(cur);
-      } else if (more) {
-#pragma unroll
-        for (uint nf = 0; nf < 2; ++nf) cur[nf][0] = nxt[nf][0], cur[nf][1] = nxt[nf][1];
-      }
+      stream.after_span(p0, p1, c, more);
     }
   }
   }
@@ -756,6 +924,44 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
       }
 #pragma unroll
       for (uint r = 0; r < L; ++r) acc[r][0] = total[r][0], acc[r][1] = total[r][1];
+    } else if constexpr (F32) {
+      // Apple7/8 (L=4): batch 4 splits one lane at a time (16 temp floats) to
+      // hide coherent partial-load latency without L*G*2 register pressure;
+      // bitwise identical to split_sum.
+      constexpr uint G = 4;
+#pragma unroll
+      for (uint r = 0; r < L; ++r) {
+        float2 total0 = float2(0), total1 = float2(0);
+        for (uint s0 = 0; s0 < splits; s0 += G) {
+          float2 v0[G], v1[G];
+#pragma unroll
+          for (uint j = 0; j < G; ++j) {
+            const uint s = s0 + j;
+            if (s < splits) {
+              if (s == tg.y) {
+                v0[j] = acc[r][0];
+                v1[j] = acc[r][1];
+              } else {
+                device coherent(device) float *slot0 =
+                    partials + ((ulong(r) * splits + s) * 8 + fn) * stride + p.out_offset + base + fm;
+                device coherent(device) float *slot1 = slot0 + 8;
+                v0[j] = float2(slot0[0], slot0[stride]);
+                v1[j] = float2(slot1[0], slot1[stride]);
+              }
+            }
+          }
+#pragma unroll
+          for (uint j = 0; j < G; ++j) {
+            if (s0 + j < splits) {
+#pragma clang fp reassociate(off)
+              total0 += v0[j];
+              total1 += v1[j];
+            }
+          }
+        }
+        acc[r][0] = total0;
+        acc[r][1] = total1;
+      }
     } else {
 #pragma unroll
       for (uint r = 0; r < L; ++r)
@@ -791,11 +997,13 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
                                    device Out *out, device coherent(device) float *partials,
                                    device atomic_uint *counters, const GgufDecodeParams p,
                                    uint2 tg, uint tid, uint sg, uint lane,
-                                   threadgroup const LutPair<F, F32> *lut,
+                                   threadgroup const LutEntry<F, F32> *lut,
                                    threadgroup Coef<F> *coefs, threadgroup uint *arrival) {
   typedef Shape<F, F32> S;
   typedef Coef<F> C;
   constexpr uint FG = 4 / S::CG;  // fragments per coefficient group
+  constexpr bool DirectCoef = kDirectCoef<F, F32>;
+  constexpr bool GroupPipe = kGroupPipeline<F, F32>;
   const uint K = p.input_size, spans = K / GGUF_TABLE16_SPAN_INPUTS, groups = K / 32, splits = p.splits;
   const ulong tileSums = table16_sums_per_tile(K);
   const uint units = spans / S::UnitSpans;
@@ -806,6 +1014,7 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
   const uint plane_tile = col_base / QUANT_TILE_ROWS, plane_row = col_base % QUANT_TILE_ROWS;
   constexpr uint NC = GGUF_REGISTER_COLUMNS;
   threadgroup C *cu = coefs + sg * NC * S::J;
+  if constexpr (DirectCoef) static_cast<void>(cu);
 
   // Weight streams: fragment 0 reads gate, fragment 1 reads up.
   const uint first = u0_split * S::UnitSpans;
@@ -813,14 +1022,7 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
   device uchar *p0[2] = {g0 + at * F::P0, u0 + at * F::P0};
   device uchar *p1[2] = {g1 + at * F::P1, u1 + at * F::P1};
 
-  typename F::Chunk cur[2][2], nxt[2][2];
-  const auto load = [&](thread typename F::Chunk (&ch)[2][2]) __attribute__((always_inline)) {
-#pragma unroll
-    for (uint nf = 0; nf < 2; ++nf) {
-      ch[nf][0] = F::loadChunk(p0[nf], p1[nf], c);
-      ch[nf][1] = F::loadChunk(p0[nf] + QUANT_TILE_ROWS * F::P0, p1[nf] + QUANT_TILE_ROWS * F::P1, c);
-    }
-  };
+  WeightStream<F, F32, GroupPipe> stream;
   typedef TableElem<F32> T;
   device const vec<T, 8> *xt = reinterpret_cast<device const vec<T, 8> *>(table + ulong(first) * GGUF_TABLE16_SPAN_VALUES);
   device const float *seeds = sums + ulong(first) * GGUF_TABLE16_SPAN_SEEDS;
@@ -829,47 +1031,62 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
   float2 acc[L][2];
 #pragma unroll
   for (uint r = 0; r < L; ++r) acc[r][0] = acc[r][1] = float2(0);
-  load(cur);
+  stream.init(p0, p1, c, u0_split < u1_split);
   for (uint u = u0_split; u < u1_split; ++u) {
-    constexpr uint JS = F32 && S::SpanChain ? 2 : 1;
-    constexpr uint I = (NC * S::J / JS + 31) / 32;
-    CoefSource<F> src[I];
-#pragma unroll
-    for (uint i = 0; i < I; ++i) {
-      const uint e = lane + 32 * i;
-      if (e < NC * S::J / JS) {
-        const bool is_up = (e % NC) >= 8;
-        device uchar *mw0 = is_up ? u0 : g0;
-        device uchar *mw1 = is_up ? u1 : g1;
-        device uchar *mm = is_up ? um : gm;
-        const uint col = plane_row + (is_up ? (e % NC - 8) : (e % NC));
-        src[i] = coefficient_source<F, F32>(mw0, mw1, mm, plane_tile, groups, col, u, JS * (e / NC));
+    typename DirectMetaState<F, F32>::type direct_m[2];
+    if constexpr (DirectCoef) {
+      const uint meta_units = groups / F::MetaGroups;
+      if constexpr (HalfGrid<F>::Entries != 0) {
+        const ulong ma = ((ulong(plane_tile) * meta_units + u) * QUANT_TILE_ROWS + plane_row + fm) * F::MetaBytes;
+        const float dg = float(as_type<half>(F::loadMeta(gm + ma)));
+        const float du = float(as_type<half>(F::loadMeta(um + ma)));
+        direct_m[0] = F::Id == GGUF_FMT_IQ3XXS ? dg * 0.25f : dg;
+        direct_m[1] = F::Id == GGUF_FMT_IQ3XXS ? du * 0.25f : du;
+      } else if constexpr (is_same_v<F, FmtQ4KUniform>) {
+        const ulong ma = ((ulong(plane_tile) * meta_units + u) * QUANT_TILE_ROWS + plane_row + fm) * F::MetaBytes;
+        const float2 hg = F::loadMeta(gm + ma);
+        const float2 hu = F::loadMeta(um + ma);
+        direct_m[0] = float2(64.0f * hg.x, fma(64.0f, hg.x, fma(-128.0f, hg.x, hg.y)));
+        direct_m[1] = float2(64.0f * hu.x, fma(64.0f, hu.x, fma(-128.0f, hu.x, hu.y)));
       }
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+      static_cast<void>(direct_m);
+      constexpr uint JS = F32 && S::SpanChain ? 2 : 1;
+      constexpr uint I = (NC * S::J / JS + 31) / 32;
+      CoefSource<F> src[I];
 #pragma unroll
-    for (uint i = 0; i < I; ++i) {
-      const uint e = lane + 32 * i;
-      if (e < NC * S::J / JS) {
-        C k = coefficient<F, F32>(src[i], u, JS * (e / NC));
-        if constexpr (F32 && NibbleChunk<F>::value) k = float2(64 * k.x, fma(64.0f, k.x, k.y));
-        if constexpr (F32 && CenteredChunk<F>::value) k = CenteredChunk<F>::Scale * k;
-        cu[JS * (e / NC) * NC + e % NC] = k;
+      for (uint i = 0; i < I; ++i) {
+        const uint e = lane + 32 * i;
+        if (e < NC * S::J / JS) {
+          const bool is_up = (e % NC) >= 8;
+          device uchar *mw0 = is_up ? u0 : g0;
+          device uchar *mw1 = is_up ? u1 : g1;
+          device uchar *mm = is_up ? um : gm;
+          const uint col = plane_row + (is_up ? (e % NC - 8) : (e % NC));
+          src[i] = coefficient_source<F, F32>(mw0, mw1, mm, plane_tile, groups, col, u, JS * (e / NC));
+        }
       }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+      for (uint i = 0; i < I; ++i) {
+        const uint e = lane + 32 * i;
+        if (e < NC * S::J / JS) {
+          C k = coefficient<F, F32>(src[i], u, JS * (e / NC));
+          if constexpr (F32 && NibbleChunk<F>::value) k = float2(64 * k.x, fma(64.0f, k.x, k.y));
+          if constexpr (F32 && CenteredChunk<F>::value) k = CenteredChunk<F>::Scale * k;
+          cu[JS * (e / NC) * NC + e % NC] = k;
+        }
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
     for (uint us = 0; us < S::UnitSpans; ++us) {
       const bool more = us + 1 < S::UnitSpans || u + 1 < u1_split;
-#pragma unroll
-      for (uint nf = 0; nf < 2; ++nf) {
-        p0[nf] += 2 * QUANT_TILE_ROWS * F::P0;
-        p1[nf] += 2 * QUANT_TILE_ROWS * F::P1;
-      }
-      if constexpr (!F32) {
-        if (more) load(nxt);
-      }
+      stream.before_span(p0, p1, c, more);
       if constexpr (F32 && S::SpanChain) {
+        static_assert(DirectCoef && (F::MetaGroups == 2 || F::MetaGroups == 4),
+                      "F32 SpanChain loads 64/128-input affine meta directly per lane");
+        const uint meta_units = groups / F::MetaGroups;
         float2 dot[L][2];
 #pragma unroll
         for (uint r = 0; r < L; ++r) dot[r][0] = dot[r][1] = float2(0);
@@ -877,12 +1094,21 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
         for (uint q = 0; q < 2; ++q) {
           vec<OperandType<F, F32>, 2> a[2][4];
 #pragma unroll
-          for (uint nf = 0; nf < 2; ++nf)
+          for (uint nf = 0; nf < 2; ++nf) {
+            const typename F::Chunk ch = stream.chunk(nf, q, c);
 #pragma unroll
             for (uint f = 0; f < 4; ++f) {
-              if constexpr (NibbleSpan<F>::value) a[nf][f] = nibble_subnormal(cur[nf][q], f);
-              else a[nf][f] = operand_f32<F>(cur[nf][q], f, lut);
+              if constexpr (NibbleSpan<F>::value) a[nf][f] = nibble_subnormal(ch, f);
+              else a[nf][f] = operand_f32<F>(ch, f, lut);
             }
+          }
+          stream.after_decode(p0, p1, c, q == 0 || more);
+          if (q == 0 && (us % (F::MetaGroups / 2) == 0)) {
+            const uint mu = (u * 2 * S::UnitSpans + us * 2) / F::MetaGroups;
+            const ulong ma = ((ulong(plane_tile) * meta_units + mu) * QUANT_TILE_ROWS + plane_row + fm) * F::MetaBytes;
+            direct_m[0] = F::loadMeta(gm + ma);
+            direct_m[1] = F::loadMeta(um + ma);
+          }
 #pragma unroll
           for (uint r = 0; r < L; ++r) {
             const vec<T, 8> bq = xt[ulong(r) * K + (8 * q + fm) * 4 + c];
@@ -894,22 +1120,29 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
             }
           }
         }
-        C cs[2];
+        float sc[2], mn[2];
 #pragma unroll
-        for (uint nf = 0; nf < 2; ++nf) cs[nf] = cu[us * 2 * NC + nf * 8 + fm];
+        for (uint nf = 0; nf < 2; ++nf) {
+          const QuantCoef k = F::coef(direct_m[nf], 0);
+          if constexpr (NibbleSpan<F>::value) {
+            sc[nf] = 16777216.0f * k.s.x;
+            mn[nf] = k.m.x;
+          } else if constexpr (S::Wide) {
+            sc[nf] = k.s.x;
+            mn[nf] = k.m.x;
+          } else {
+            sc[nf] = k.s.x;
+            mn[nf] = fma(-128.0f, k.s.x, k.m.x);
+          }
+        }
 #pragma unroll
         for (uint r = 0; r < L; ++r) {
           device const float *rs = s32 + ulong(r) * tileSums + fn;
           const float2 sum = *(device const float2 *)rs + *(device const float2 *)(rs + 8);
 #pragma unroll
           for (uint nf = 0; nf < 2; ++nf) {
-            if constexpr (NibbleSpan<F>::value) {
-              acc[r][nf] = fma(dot[r][nf], 16777216.0f * cs[nf].x, acc[r][nf]);
-              acc[r][nf] = fma(sum, fma(128.0f, cs[nf].x, cs[nf].y), acc[r][nf]);
-            } else {
-              acc[r][nf] = fma(dot[r][nf], cs[nf].x, acc[r][nf]);
-              acc[r][nf] = fma(sum, cs[nf].y, acc[r][nf]);
-            }
+            acc[r][nf] = fma(dot[r][nf], sc[nf], acc[r][nf]);
+            acc[r][nf] = fma(sum, mn[nf], acc[r][nf]);
           }
         }
       } else
@@ -923,16 +1156,27 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
         C cs[S::CG][2];
 #pragma unroll
         for (uint nf = 0; nf < 2; ++nf) {
+          const typename F::Chunk ch = stream.chunk(nf, q, c);
+          if constexpr (F32 && HalfGrid<F>::Entries != 0) {
+            half_grid_operands<F>(ch, lut, a[nf]);
+            cs[0][nf] = direct_m[nf] * float(int(((ch >> 25) & 0x1Eu) | 1u));
+          } else {
 #pragma unroll
-          for (uint f = 0; f < 4; ++f) {
-            if constexpr (nibbles) a[nf][f] = nibble_operand(cur[nf][q], f);
-            else if constexpr (centered) a[nf][f] = CenteredChunk<F>::operand(cur[nf][q], f);
-            else if constexpr (F32) a[nf][f] = operand_f32<F>(cur[nf][q], f, lut);
-            else a[nf][f] = operand<F>(cur[nf][q], f, lut);
+            for (uint f = 0; f < 4; ++f) {
+              if constexpr (nibbles) a[nf][f] = nibble_operand(ch, f);
+              else if constexpr (centered) a[nf][f] = CenteredChunk<F>::operand(ch, f);
+              else if constexpr (F32) a[nf][f] = operand_f32<F>(ch, f, lut);
+              else a[nf][f] = operand<F>(ch, f, lut);
+            }
+            if constexpr (F32 && is_same_v<F, FmtQ4KUniform>) {
+              cs[0][nf] = direct_m[nf];
+            } else {
+#pragma unroll
+              for (uint h = 0; h < S::CG; ++h) cs[h][nf] = cu[((us * 2 + q) * S::CG + h) * NC + nf * 8 + fm];
+            }
           }
-#pragma unroll
-          for (uint h = 0; h < S::CG; ++h) cs[h][nf] = cu[((us * 2 + q) * S::CG + h) * NC + nf * 8 + fm];
         }
+        stream.after_decode(p0, p1, c, q == 0 || more);
 #pragma unroll
         for (uint r = 0; r < L; ++r) {
           const vec<T, 8> bq = xt[ulong(r) * K + (8 * q + fm) * 4 + c];
@@ -993,12 +1237,7 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
       xt += GGUF_TABLE16_SPAN_VALUES / 8;
       seeds += GGUF_TABLE16_SPAN_SEEDS;
       s32 += GGUF_TABLE16_SPAN_SUMS;
-      if constexpr (F32) {
-        if (more) load(cur);
-      } else if (more) {
-#pragma unroll
-        for (uint nf = 0; nf < 2; ++nf) cur[nf][0] = nxt[nf][0], cur[nf][1] = nxt[nf][1];
-      }
+      stream.after_span(p0, p1, c, more);
     }
   }
 
@@ -1020,16 +1259,41 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
       at_u[stride] = acc[r][1].y;
     }
     if (!split_arrive_last(counter, splits, tid, arrival)) return;
+    // Batch up to 4 splits of both gate and up per lane before adding in split
+    // order (bitwise identical to split_sum, bounding live temps to 16 floats
+    // at all lane counts L = 1..4).
+    constexpr uint G = 4;
 #pragma unroll
     for (uint r = 0; r < L; ++r) {
-      acc[r][0] = split_sum(acc[r][0], tg.y, splits, [&](uint s) {
-        device coherent(device) float *at = slot(r, s);
-        return float2(at[0], at[stride]);
-      });
-      acc[r][1] = split_sum(acc[r][1], tg.y, splits, [&](uint s) {
-        device coherent(device) float *at = slot(r, splits + s);
-        return float2(at[0], at[stride]);
-      });
+      float2 tg_acc = float2(0), tu_acc = float2(0);
+      for (uint s0 = 0; s0 < splits; s0 += G) {
+        float2 vg[G], vu[G];
+#pragma unroll
+        for (uint j = 0; j < G; ++j) {
+          const uint s = s0 + j;
+          if (s < splits) {
+            if (s == tg.y) {
+              vg[j] = acc[r][0];
+              vu[j] = acc[r][1];
+            } else {
+              device coherent(device) float *ag = slot(r, s);
+              device coherent(device) float *au = slot(r, splits + s);
+              vg[j] = float2(ag[0], ag[stride]);
+              vu[j] = float2(au[0], au[stride]);
+            }
+          }
+        }
+#pragma unroll
+        for (uint j = 0; j < G; ++j) {
+          if (s0 + j < splits) {
+#pragma clang fp reassociate(off)
+            tg_acc += vg[j];
+            tu_acc += vu[j];
+          }
+        }
+      }
+      acc[r][0] = tg_acc;
+      acc[r][1] = tu_acc;
     }
     split_release(counter, tid);
   }
@@ -1114,7 +1378,7 @@ GGUF_SG_FORMAT(FmtQ4KUniform, q4ku)
                    constant GgufDecodeParams &p [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],       \
                    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],        \
                    uint lane [[thread_index_in_simdgroup]]) {                                                   \
-    threadgroup gguf_sg::LutPair<F, true> lut[gguf_sg::kLutEntries<F, true>];                                   \
+    threadgroup gguf_sg::LutEntry<F, true> lut[gguf_sg::kLutEntries<F, true>];                                  \
     threadgroup gguf_sg::Coef<F> coefs[gguf_sg::kCoefs<F, true>];                                               \
     threadgroup uint arrival;                                                                                   \
     gguf_sg::lut_table<F, true>(lut, tid, GGUF_REGISTER_THREADS);                                               \
@@ -1130,7 +1394,7 @@ GGUF_SG_FORMAT(FmtQ4KUniform, q4ku)
                    device atomic_uint *counters [[buffer(10)]], constant GgufDecodeParams &p [[buffer(11)]],    \
                    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],         \
                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {       \
-    threadgroup gguf_sg::LutPair<F, true> lut[gguf_sg::kLutEntries<F, true>];                                   \
+    threadgroup gguf_sg::LutEntry<F, true> lut[gguf_sg::kLutEntries<F, true>];                                  \
     threadgroup gguf_sg::Coef<F> coefs[gguf_sg::kCoefs<F, true>];                                               \
     threadgroup uint arrival;                                                                                   \
     gguf_sg::lut_table<F, true>(lut, tid, GGUF_REGISTER_THREADS);                                               \
@@ -1148,6 +1412,7 @@ GGUF_SG_FORMAT(FmtQ4KUniform, q4ku)
   GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l3_gu, F, 3) GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l4_gu, F, 4)
 #define GGUF_SGF_FORMAT(F, f) GGUF_SGF_LANES(gguf_sg::F32Format<F>::type, f)
 QUANT_REGISTER_FORMATS(GGUF_SGF_FORMAT)
+GGUF_SGF_FORMAT(FmtQ4KUniform, q4ku)
 #undef GGUF_SGF_FORMAT
 #undef GGUF_SGF_LANES
 #undef GGUF_SGF_EPILOGUES
@@ -1214,7 +1479,7 @@ GGUF_SG_FUSED(4)
                    device atomic_uint *counters [[buffer(13)]], constant GgufDecodeFusedParams &p [[buffer(14)]], \
                    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],           \
                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {         \
-    threadgroup gguf_sg::LutPair<F, true> lut[gguf_sg::kLutEntries<F, true>];                                     \
+    threadgroup gguf_sg::LutEntry<F, true> lut[gguf_sg::kLutEntries<F, true>];                                    \
     threadgroup gguf_sg::Coef<F> coefs[gguf_sg::kCoefs<F, true>];                                                 \
     threadgroup uint arrival;                                                                                     \
     gguf_sg::lut_table<F, true>(lut, tid, GGUF_REGISTER_THREADS);                                                 \
@@ -1234,6 +1499,7 @@ GGUF_SG_FUSED(4)
   GGUF_SGF_FUSED_KERNEL(gguf_decode_sgf_##f##_l3_fused, gguf_sg::F32Format<F>::type, 3)                           \
   GGUF_SGF_FUSED_KERNEL(gguf_decode_sgf_##f##_l4_fused, gguf_sg::F32Format<F>::type, 4)
 QUANT_REGISTER_FORMATS(GGUF_SGF_FUSED)
+GGUF_SGF_FUSED(FmtQ4KUniform, q4ku)
 #undef GGUF_SGF_FUSED
 #undef GGUF_SGF_FUSED_KERNEL
 #undef GGUF_SG_FUSED
