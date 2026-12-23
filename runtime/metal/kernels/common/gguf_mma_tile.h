@@ -414,14 +414,14 @@ inline bool prefill_accumulate_rows(device const bfloat *x, device uchar *w0, de
   for (uint step = step_begin; step < step_end; ++step) {
     threadgroup half *buffer = stage + ((step - step_begin) & 1) * kPrefillStage;
     if (stages) {
-      if constexpr (F::MetaGroups > 1)
-        if (step % F::MetaGroups == 0 && step != step_begin) hdr = header(step);
       stage_group<F>(packed, hdr, ushort(step % F::MetaGroups), tl, buffer + column * kStride);
       o += QUANT_TILE_ROWS;
       if (step + 1 < step_end) {
         packed = payload(step + 1);
-        // A format with a header a group loads both a step ahead: the whole threadgroup waits for the staging threads.
+        // Prefetch the next meta unit's header alongside its first payload, reusing
+        // `hdr` in place so unit boundaries never stall the threadgroup on cold meta.
         if constexpr (F::MetaGroups == 1) hdr = header(step + 1);
+        else if ((step + 1) % F::MetaGroups == 0) hdr = header(step + 1);
       }
     }
     // Without Live every simdgroup holds rows and requests its activations before the barrier, beside the staging

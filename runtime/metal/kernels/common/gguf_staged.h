@@ -74,13 +74,35 @@ inline void dequant_chunk(typename F::Chunk q, QuantCoef k, threadgroup half2 *t
 }
 template <class F, bool WideDirect = false, class Sink>
 inline void dequant32_chunks(typename F::Payload w, typename F::Meta meta, ushort j, threadgroup half2 *tl, Sink sink) {
-  QuantCoef k;
-  if constexpr (F::ScaleInChunk) k = F::coef(meta, F::chunk(w, 0)); else k = F::coef(meta, j);
+  if constexpr (F::Id == GGUF_FMT_IQ3XXS) {
+    // Extract the 4-bit scale and the four 7-bit sign bytes once per 32-element group
+    // (4 table lookups instead of 10 popcounts across chunk(w, 0) + chunk(w, 0..3)).
+    const float scale = float(as_type<half>(meta)) * float(1 + 2 * (w.b >> 28)) * 0.25f;
+    const uint s0 = kQuantSigns7[w.b & 127u];
+    const uint s1 = kQuantSigns7[(w.b >> 7) & 127u];
+    const uint s2 = kQuantSigns7[(w.b >> 14) & 127u];
+    const uint s3 = kQuantSigns7[(w.b >> 21) & 127u];
 #pragma unroll
-  for (ushort c = 0; c < 4; ++c) {
-    half4 lo, hi;
-    dequant_chunk<F, WideDirect>(F::chunk(w, c), k, tl, lo, hi);
-    sink(c, lo, hi);
+    for (ushort c = 0; c < 4; ++c) {
+      const uint lo_s = (c < 2 ? s0 : s1) >> (4 * (c & 1));
+      const uint hi_s = (c < 2 ? s2 : s3) >> (4 * (c & 1));
+      const uint g0 = kIQ3XXSGrid[(w.a.x >> (8 * c)) & 0xFFu];
+      const uint g1 = kIQ3XXSGrid[(w.a.y >> (8 * c)) & 0xFFu];
+      half4 lo = half4(float4(as_type<uchar4>(g0)) * scale);
+      half4 hi = half4(float4(as_type<uchar4>(g1)) * scale);
+      lo = select(lo, -lo, bool4(lo_s & 1u, lo_s & 2u, lo_s & 4u, lo_s & 8u));
+      hi = select(hi, -hi, bool4(hi_s & 1u, hi_s & 2u, hi_s & 4u, hi_s & 8u));
+      sink(c, lo, hi);
+    }
+  } else {
+    QuantCoef k;
+    if constexpr (F::ScaleInChunk) k = F::coef(meta, F::chunk(w, 0)); else k = F::coef(meta, j);
+#pragma unroll
+    for (ushort c = 0; c < 4; ++c) {
+      half4 lo, hi;
+      dequant_chunk<F, WideDirect>(F::chunk(w, c), k, tl, lo, hi);
+      sink(c, lo, hi);
+    }
   }
 }
 // The group into a stage column: chunk c's pairs 0, 1 at dst + 4c, pairs 2, 3 at dst + 16 + 4c.
