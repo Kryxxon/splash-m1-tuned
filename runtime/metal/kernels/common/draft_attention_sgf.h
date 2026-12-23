@@ -88,13 +88,16 @@ inline void split_phase_sgf(
 #pragma unroll
       for (uint b = 0; b < 2; ++b)
 #pragma unroll
-        for (uint s = 0; s < 4; ++s) {
-          const uint key = base_slot + page_token(fm, s);
-          KeyRun<bfloat> run;
-          run.load(keys + ulong(key) * D + 64 * b + 8 * fn);
+        for (uint s0 = 0; s0 < 4; s0 += 2) {
+          KeyRun<bfloat> r0, r1;
+          r0.load(keys + ulong(base_slot + page_token(fm, s0)) * D + 64 * b + 8 * fn);
+          r1.load(keys + ulong(base_slot + page_token(fm, s0 + 1)) * D + 64 * b + 8 * fn);
 #pragma unroll
-          for (uint t = 0; t < 8; ++t)
-            mma(scores[s], run.step(t), bfloat_pair(my_q[(b * 8 + t) * 32 + lane]));
+          for (uint t = 0; t < 8; ++t) {
+            const float2 qv = bfloat_pair(my_q[(b * 8 + t) * 32 + lane]);
+            mma(scores[s0], r0.step(t), qv);
+            mma(scores[s0 + 1], r1.step(t), qv);
+          }
         }
 
       bool2 valid[4];
@@ -140,13 +143,18 @@ inline void split_phase_sgf(
 
       device const bfloat *value_row = values + ulong(fm) * value_stride + base_slot + 4 * fn;
 #pragma unroll
-      for (uint d = 0; d < 16; ++d) {
-        ValueRun<bfloat> run;
-        run.load(value_row + ulong(d * 8) * value_stride);
-        mma(output[d], run.step(0), prob[0]);
-        mma(output[d], run.step(1), prob[1]);
-        mma(output[d], run.step(2), prob[2]);
-        mma(output[d], run.step(3), prob[3]);
+      for (uint d = 0; d < 16; d += 2) {
+        ValueRun<bfloat> r0, r1;
+        r0.load(value_row + ulong(d * 8) * value_stride);
+        r1.load(value_row + ulong((d + 1) * 8) * value_stride);
+        mma(output[d], r0.step(0), prob[0]);
+        mma(output[d + 1], r1.step(0), prob[0]);
+        mma(output[d], r0.step(1), prob[1]);
+        mma(output[d + 1], r1.step(1), prob[1]);
+        mma(output[d], r0.step(2), prob[2]);
+        mma(output[d + 1], r1.step(2), prob[2]);
+        mma(output[d], r0.step(3), prob[3]);
+        mma(output[d + 1], r1.step(3), prob[3]);
       }
     }
   }
@@ -191,9 +199,11 @@ inline void split_phase_sgf(
     }
 
 #pragma unroll
-    for (uint d = 0; d < 16; ++d) {
-      const uint vpair = *reinterpret_cast<device const uint *>(query_values + (8 * d + fm) * Rows + fn);
-      mma(output[d], bfloat_pair(vpair), prob);
+    for (uint d = 0; d < 16; d += 2) {
+      const uint vp0 = *reinterpret_cast<device const uint *>(query_values + (8 * d + fm) * Rows + fn);
+      const uint vp1 = *reinterpret_cast<device const uint *>(query_values + (8 * (d + 1) + fm) * Rows + fn);
+      mma(output[d], bfloat_pair(vp0), prob);
+      mma(output[d + 1], bfloat_pair(vp1), prob);
     }
   }
 

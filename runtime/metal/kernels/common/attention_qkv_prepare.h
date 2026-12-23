@@ -65,13 +65,13 @@ inline void full_qkv_storage_phase(
   const float inverse = rms_inverse_of_sums<HeadDim / 32, Epsilon>(element * element, HeadDim,
                                                                    reductions, thread_index, lane,
                                                                    simd_group);
-  normalized[thread_index] =
-      bfloat(element * inverse * float(weight[thread_index]));
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const bfloat normed = bfloat(element * inverse * float(weight[thread_index]));
   // The thread's dimension of the head: a rotated pair's first or second
-  // half, or the rest as normalized.
-  bfloat result = normalized[thread_index];
+  // half, or the rest as normalized. NoPE layers skip the threadgroup store and barrier.
+  bfloat result = normed;
   if constexpr (RotaryPairs != 0) {
+    normalized[thread_index] = normed;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (thread_index < 2 * RotaryPairs) {
       const uint pair = thread_index % RotaryPairs;
       const float first = float(normalized[pair]), second = float(normalized[pair + RotaryPairs]);
@@ -80,6 +80,8 @@ inline void full_qkv_storage_phase(
       result = thread_index < RotaryPairs ? bfloat(first * cosine - second * sine)
                                           : bfloat(second * cosine + first * sine);
     }
+  } else {
+    static_cast<void>(normalized);
   }
   if (query) {
     const uint kv_head = head_index / (QHeads / KHeads), local_head = head_index % (QHeads / KHeads);
