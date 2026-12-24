@@ -23,7 +23,7 @@ Built on top of `paperniuk/splash` (`b0390f3f`) with the following Apple7/8 kern
 
 ## Benchmark snapshot (24-core M1 Max)
 
-Measured on a **24-core Apple M1 Max** running `Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M.gguf` with local `draft-int4`, `mmproj` (`F16`), and `--kv-format q4_gs32_zpf16`, comparing `paperniuk/splash` (`m1` `b0390f3f`) against `splash-m1-tuned`:
+Measured on a **24-core Apple M1 Max** running Muse Glimmer 1.5 30B (`Q4_K_M` GGUF) with local `draft-int4`, `mmproj` (`F16`), and `--kv-format q4_gs32_zpf16`, comparing `paperniuk/splash` (`m1` `b0390f3f`) against `splash-m1-tuned`:
 
 | Metric | `paperniuk/splash` (`b0390f3f`) | `splash-m1-tuned` | Delta |
 |---|---:|---:|---:|
@@ -64,7 +64,7 @@ This builds `./build/splash` and `./build/splash.metallib` (with `./splash` wrap
   --model AtomicChat/muse-glimmer-1.5 \
   --model-dir /path/to/muse_glimmer_dir \
   --draft-model /path/to/muse_glimmer_dir/draft-int4 \
-  --mmproj /path/to/muse_glimmer_dir/mmproj-Muse-Glimmer-1.5-30B-Uncensored-F16.gguf \
+  --mmproj /path/to/muse_glimmer_dir/mmproj-Muse-Glimmer-1.5-30B-F16.gguf \
   --kv-format q4_gs32_zpf16
 ```
 
