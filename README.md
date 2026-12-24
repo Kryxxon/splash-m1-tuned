@@ -10,21 +10,14 @@ A performance-tuned fork of [`paperniuk/splash`](https://github.com/paperniuk/sp
 
 ## What's changed over `paperniuk/splash` (`m1` / `1.9.1-m1`)
 
-This branch builds on `paperniuk/splash` (`b0390f3f`) and incorporates the Apple7/8 kernel commits from [`AxxzyWasTaken/splash`](https://github.com/AxxzyWasTaken/splash) (`opt/muse-glimmer-m1-max`), plus the following A/B-verified changes:
+Built on top of `paperniuk/splash` (`b0390f3f`) with the following Apple7/8 kernel, calibration, and model optimizations:
 
-### Added in `splash-m1-tuned`
 - **`nibble_subnormal` 4-bit GGUF decode (`linear_gguf_sgmatrix.metal`)**: Replaced per-pair shift/OR `nibble_operand` unpacking for 4-bit single-plane formats (`Q4_K`, `q4ku`, `Q4_1`, `Q4_0`, `AF4G32`) with subnormal float closing (`code * 2^-24` scaled by `2^24 * s, m`), matching `AF4G64` and `gguf_linear_mma.metal`.
-- **Disabled `WeightStream` (`kGroupPipeline`) on 4-bit decode formats (`linear_gguf_sgmatrix.metal`)**: Kept `WeightStream` for `IQ3_S`/`IQ3_XXS` while turning it off for 4-bit formats, eliminating a `+16.5%` single-lane (`R8`) `Q4_K` regression on 24-core M1 Max.
+- **4-bit decode pipeline tuning (`linear_gguf_sgmatrix.metal`)**: Kept `WeightStream` (`kGroupPipeline`) for `IQ3_S`/`IQ3_XXS` while disabling it on 4-bit formats, avoiding a `+16.5%` single-lane (`R8`) `Q4_K` regression on 24-core M1 Max.
 - **Apple7 split-K register-tier calibration (`KernelCalibration.hpp`)**: Added `kApple7RegisterTiers` for Apple7/8 GGUF register projections instead of reusing M3 Max tiers (adjusts split counts for attention Q/Gate/K, O, and V projections while keeping Gate+Up and FFN Down optimal).
-- **Prefill `MmaK4Meta` + nibble pair-table (`gguf_mma_tile.h`, `gguf_linear_mma.metal`)**: Enabled `Codes=true` in `gguf_prefill_mma` and `gguf_prefill_mma_split` so `Q4_K` prefill unpacks the 12-byte scale header once per superblock and uses the nibble pair-table path.
+- **Prefill `MmaK4Meta` + nibble pair-table (`gguf_mma_tile.h`, `gguf_linear_mma.metal`)**: Enabled `Codes=true` in `gguf_prefill_mma` and `gguf_prefill_mma_split` so `Q4_K` prefill unpacks the 12-byte scale header once per superblock and uses the nibble pair-table path, alongside meta-header prefetching and faster `IQ3_XXS` staged dequant.
 - **Two-tier zero-copy draft vocabulary for Muse Glimmer 1.5 30B (`MuseGlimmer.hpp`)**: Added adaptive draft-head slicing over Muse Glimmer's frequency-ordered BPE vocabulary (`106,496` rows wide / `49,152` rows narrow including the `2,048` special tokens in `[200000, 202048)`), cutting the `Q6_K` draft head R8 projection from `6.16 ms` to `1.49 ms` (−75.8%).
-
-### Inherited from `AxxzyWasTaken/splash` (`opt/muse-glimmer-m1-max`)
-- Single-command-buffer decode steps on Apple7/8 (`9501aee4`).
-- One-pass Gate+Up splits and mixed-format QKV fusion (`4241a949`).
-- Apple7/8 GGUF register decode, IQ3 kernels, and uniform `Q4_K` (`9f1295eb`, with 4-bit `WeightStream` fixed above).
-- Prefill MMA meta-header prefetching and faster `IQ3_XXS` staged dequant (`e5b95e1c`).
-- Fused normalization, NoPE QKV prep, and register paged-attention optimizations (`b536fe73`).
+- **Additional Apple7/8 decode & attention improvements**: Single-command-buffer decode steps, one-pass Gate+Up splits and mixed-format QKV fusion, uniform `Q4_K`/IQ3 decode kernels, and fused normalization / NoPE QKV prep / register paged-attention optimizations.
 
 ---
 
@@ -116,6 +109,5 @@ make build/engine-tests/gguf-projection \
 
 - Original Splash engine, models, and draft models: **[Inco (`incoai/splash`)](https://github.com/incoai/splash)**.
 - M1/M2 port and Apple7/8 Metal & ANE foundation: **[`paperniuk/splash`](https://github.com/paperniuk/splash)** and its contributors (`@ghisguth`, `@sady4850`, `@wtfsayo`, `@abssoul`, `@airiclenz`, `@UtmostMaker`, `@brobert1984`, `@CarloArpini`).
-- Upstream Apple7/8 optimization branch (`opt/muse-glimmer-m1-max`): **[`AxxzyWasTaken/splash`](https://github.com/AxxzyWasTaken/splash)**.
 
 Licensed under **Apache-2.0** — see [LICENSE](LICENSE). The GGUF kernels include MIT-licensed material from llama.cpp — see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES). Model weights keep their own licenses.
