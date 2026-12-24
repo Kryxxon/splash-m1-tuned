@@ -465,6 +465,40 @@ void outcomesOfCycles() {
           "verify rows past the tree were accepted");
 }
 
+void arithmeticLookups() {
+  using splash::model::ArithmeticLookup;
+  using splash::model::proposeArithmeticLookup;
+  // Periodic arithmetic stride with both positive and negative column deltas.
+  const std::vector<uint32_t> strided{51, 2, 7, 89, 46, 2, 14, 89, 41, 2, 21, 89};
+  const ArithmeticLookup s = proposeArithmeticLookup(strided, 7, 92);
+  require(s.matchLength == 12 && s.tokens == std::vector<uint32_t>{36, 2, 28, 89, 31, 2, 35},
+          "periodic arithmetic stride did not extrapolate");
+  // Stops before going out of vocabulary or below zero.
+  const ArithmeticLookup bounded = proposeArithmeticLookup(std::vector<uint32_t>{1, 4, 7, 10}, 4, 16);
+  require(bounded.tokens == std::vector<uint32_t>{13}, "periodic stride exceeded vocabulary");
+  require(proposeArithmeticLookup(std::vector<uint32_t>{7, 4, 1}, 4, 9).tokens.empty(),
+          "negative token was proposed");
+  // Pure constant repetition stays with the exact trie (at least one column must change).
+  require(proposeArithmeticLookup(std::vector<uint32_t>{4, 5, 4, 5, 4, 5}, 5, 32).tokens.empty(),
+          "constant repetition triggered arithmetic lookup");
+  // Multi-digit decimal counter carry with non-contiguous digit token IDs.
+  const std::array<uint32_t, 10> digits{14, 8, 24, 6, 11, 12, 21, 13, 1, 26};
+  const std::vector<uint32_t> counter{27, 26, 12, 3, 5, 26, 13, 3, 5, 26, 26, 3, 5}; // 95, 97, 99
+  const ArithmeticLookup c = proposeArithmeticLookup(counter, 7, 32, digits);
+  require(c.tokens == std::vector<uint32_t>{digits[1], digits[0], digits[1], 3, 5, digits[1], digits[0]},
+          "decimal counter carry did not extrapolate across 99 -> 101");
+  // Rejects leading zeros on decimal counters (with non-contiguous digits so stride cannot match),
+  // zero step, and inconsistent steps.
+  require(proposeArithmeticLookup(std::vector<uint32_t>{digits[0], digits[5], 3, digits[0], digits[7], 3, digits[0],
+                                                        digits[9], 3},
+                                  4, 32, digits)
+              .tokens.empty(),
+          "leading zero counter was accepted");
+  const std::array<uint32_t, 10> plain{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+  require(proposeArithmeticLookup(std::vector<uint32_t>{6, 10, 4, 10, 1, 10}, 4, 32, plain).tokens.empty(),
+          "non-constant counter step was accepted");
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc != 2)
@@ -480,6 +514,7 @@ int main(int argc, char **argv) {
     learnsFromOutcomes();
     greedyAndSampledLanesCountApart();
     outcomesOfCycles();
+    arithmeticLookups();
   } catch (const std::exception &error) {
     std::cerr << "lookup_proposals_test: FAIL: " << error.what() << '\n';
     return 1;

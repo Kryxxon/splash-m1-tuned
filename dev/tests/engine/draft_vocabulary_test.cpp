@@ -7,6 +7,7 @@
 #include "TestChecks.hpp"
 #include "metal/abi/QuantFormat.h"
 #include "model/DFlashDraft.hpp"
+#include "model/MuseGlimmer.hpp"
 #include "model/QwenHybridLayout.hpp"
 #include "ops/DraftSelector.hpp"
 #include "ops/Weights.hpp"
@@ -72,6 +73,20 @@ void headRowsHoldEachToken() {
   };
   check({splash::model::kQwenNarrowDraftVocabulary, splash::model::kQwenDraftVocabulary, {}}, 248'320,
         "the Qwen families' vocabularies");
+  check(DFlashDraft::vocabularyTiers(splash::model::kQwenDraftVocabulary, splash::model::kQwenNarrowDraftVocabulary),
+        248'320, "the Qwen families' auto tiers");
+  check(DFlashDraft::vocabularyTiers(splash::model::kMuseGlimmerDraftVocabulary,
+                                     splash::model::kMuseGlimmerNarrowDraftVocabulary),
+        202'048, "Muse Glimmer's auto tiers");
+  require(DFlashDraft::vocabularyTiers(splash::model::kQwenDraftVocabulary, splash::model::kQwenNarrowDraftVocabulary)
+                  .front() == DraftVocabulary{32'768, 248'000},
+          "Qwen auto tiers did not start at 32K");
+  require(DFlashDraft::vocabularyTiers(splash::model::kMuseGlimmerDraftVocabulary,
+                                       splash::model::kMuseGlimmerNarrowDraftVocabulary)
+                  .front() == DraftVocabulary{32'768, 200'000},
+          "Muse Glimmer auto tiers did not start at 32K");
+  require(DFlashDraft::vocabularyTiers({4096, 7936}, {2048, 7936}).size() == 3,
+          "small synthetic subsets should not insert extra tiers");
   check({{512, 960}, {}}, 1024, "a subset of both parts");
   check({{512, 1024}, {}}, 1024, "a leading part alone");
   check({{0, 384}, {}}, 1024, "a trailing part alone");

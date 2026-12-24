@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace splash::model {
@@ -117,6 +118,133 @@ std::span<const uint32_t> LookupIndex::proposals(uint32_t count) const noexcept 
     return {};
   const size_t begin = size_t{match_.end} + 1;
   return std::span(tokens_).subspan(begin, std::min<size_t>(count, tokens_.size() - begin));
+}
+
+namespace {
+
+constexpr size_t kArithmeticTail = 512;
+constexpr size_t kMaxArithmeticPeriod = 32;
+constexpr size_t kMaxCounterSeparator = 32;
+constexpr size_t kMaxCounterDigits = 18;
+
+int digitValue(uint32_t token, std::span<const uint32_t> digits) noexcept {
+  for (size_t i = 0; i < digits.size(); ++i)
+    if (digits[i] == token) return static_cast<int>(i);
+  return -1;
+}
+
+ArithmeticLookup proposeDecimalCounter(std::span<const uint32_t> tail, uint32_t count,
+                                       std::span<const uint32_t> digits) {
+  if (digits.size() != 10 || !count || tail.size() < 6) return {};
+  size_t sepLen = 0;
+  while (sepLen <= kMaxCounterSeparator && sepLen < tail.size() &&
+         digitValue(tail[tail.size() - 1 - sepLen], digits) < 0)
+    ++sepLen;
+  if (!sepLen || sepLen > kMaxCounterSeparator || sepLen >= tail.size()) return {};
+  const std::span<const uint32_t> separator = tail.last(sepLen);
+
+  size_t cursor = tail.size();
+  int64_t values[3]{};
+  for (int64_t &value : values) {
+    if (cursor < sepLen || !std::ranges::equal(tail.subspan(cursor - sepLen, sepLen), separator)) return {};
+    cursor -= sepLen;
+    size_t len = 0;
+    while (len < kMaxCounterDigits && len < cursor && digitValue(tail[cursor - 1 - len], digits) >= 0) ++len;
+    if (!len || (len < cursor && digitValue(tail[cursor - 1 - len], digits) >= 0)) return {};
+    const size_t start = cursor - len;
+    if (len > 1 && tail[start] == digits[0]) return {};
+    int64_t acc = 0;
+    for (size_t i = 0; i < len; ++i) {
+      const int d = digitValue(tail[start + i], digits);
+      if (d < 0) return {};
+      acc = acc * 10 + d;
+    }
+    value = acc;
+    cursor = start;
+  }
+
+  const int64_t last = values[0], middle = values[1], first = values[2];
+  const int64_t step = last - middle;
+  if (step == 0 || step != middle - first) return {};
+
+  ArithmeticLookup result;
+  result.matchLength =
+      std::clamp<uint32_t>(static_cast<uint32_t>(tail.size() - cursor), LookupIndex::kMinimumMatch,
+                           LookupIndex::kLongestMatch);
+  result.tokens.reserve(count);
+  int64_t current = last;
+  char buf[32];
+  while (result.tokens.size() < count) {
+    if ((step > 0 && current > std::numeric_limits<int64_t>::max() - step) ||
+        (step < 0 && current < -step))
+      break;
+    current += step;
+    if (current < 0) break;
+    // Format non-negative decimal digits in reverse, then emit with `digits`.
+    size_t len = 0;
+    int64_t v = current;
+    do {
+      buf[len++] = static_cast<char>(v % 10);
+      v /= 10;
+    } while (v > 0);
+    for (size_t i = len; i-- > 0 && result.tokens.size() < count;)
+      result.tokens.push_back(digits[static_cast<size_t>(buf[i])]);
+    for (uint32_t tok : separator) {
+      if (result.tokens.size() >= count) break;
+      result.tokens.push_back(tok);
+    }
+  }
+  if (result.tokens.empty()) result.matchLength = 0;
+  return result;
+}
+
+} // namespace
+
+ArithmeticLookup proposeArithmeticLookup(std::span<const uint32_t> tokens, uint32_t count, uint32_t vocabularySize,
+                                         std::span<const uint32_t> digitTokens) {
+  if (!count || !vocabularySize || tokens.size() < 3) return {};
+  const std::span<const uint32_t> tail = tokens.last(std::min(tokens.size(), kArithmeticTail));
+  if (digitTokens.size() == 10) {
+    ArithmeticLookup counter = proposeDecimalCounter(tail, count, digitTokens);
+    if (!counter.tokens.empty()) return counter;
+  }
+  const size_t n = tail.size();
+  const size_t maxPeriod = std::min(n / 3, kMaxArithmeticPeriod);
+  for (size_t period = 1; period <= maxPeriod; ++period) {
+    const size_t last = n - period;
+    bool matches = true;
+    bool anyNonZero = false;
+    for (size_t i = last; i < n; ++i) {
+      const int64_t d1 = static_cast<int64_t>(tail[i]) - static_cast<int64_t>(tail[i - period]);
+      const int64_t d2 = static_cast<int64_t>(tail[i - period]) - static_cast<int64_t>(tail[i - 2 * period]);
+      if (d1 != d2) {
+        matches = false;
+        break;
+      }
+      if (d1 != 0) anyNonZero = true;
+    }
+    if (!matches || !anyNonZero) continue;
+    ArithmeticLookup result;
+    result.tokens.reserve(count);
+    std::vector<uint32_t> ring(tail.begin() + static_cast<std::ptrdiff_t>(last - period), tail.end());
+    ring.reserve(2 * period + count);
+    for (uint32_t k = 0; k < count; ++k) {
+      const size_t cur = period + k;
+      const int64_t delta = static_cast<int64_t>(ring[cur]) - static_cast<int64_t>(ring[cur - period]);
+      const int64_t next = static_cast<int64_t>(ring[cur]) + delta;
+      if (next < 0 || static_cast<uint64_t>(next) >= vocabularySize) break;
+      const auto tok = static_cast<uint32_t>(next);
+      ring.push_back(tok);
+      result.tokens.push_back(tok);
+    }
+    if (!result.tokens.empty()) {
+      result.matchLength =
+          std::clamp<uint32_t>(static_cast<uint32_t>(3 * period), LookupIndex::kMinimumMatch,
+                               LookupIndex::kLongestMatch);
+      return result;
+    }
+  }
+  return {};
 }
 
 uint32_t LookupAcceptance::lengthBucket(uint32_t length) {

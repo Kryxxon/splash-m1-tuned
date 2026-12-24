@@ -217,8 +217,8 @@ static_assert(sizeof(ExcludedAfterParams) ==
               "Excluded-after parameters are the same size on both sides");
 
 // The most runs of a draft step's logits (DraftTokenRun): two of each of the
-// three vocabularies a lane may propose from (model::DFlashDraft).
-#define SPLASH_DRAFT_TOKEN_RUNS 6u
+// vocabularies a lane may propose from (model::DFlashDraftStep::kVocabularies).
+#define SPLASH_DRAFT_TOKEN_RUNS 10u
 // The logits of the `tokens` tokens from `token` on for the lanes at places 0
 // to lanes - 1 of a draft step: token + c's at proposal position i of the lane
 // at place p lies at logits + (p * SPLASH_DRAFT_PROPOSAL_TOKENS + i) * stride

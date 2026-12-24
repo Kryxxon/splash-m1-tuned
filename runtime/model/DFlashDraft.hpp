@@ -279,8 +279,8 @@ loadDFlashDraftWeights(metal::MetalBackend &backend, DraftCheckpointLoader &file
 // wider one, the narrowest first. The head writes their logits so
 // (DFlashDraft::addHead) and the selection reads them (addSelection).
 struct DFlashDraftStep final {
-  // A draft's vocabularies: the narrower subset, the subset and the whole.
-  static constexpr uint32_t kVocabularies = 3;
+  // Up to five nested vocabularies a draft step may propose from (narrowest to whole).
+  static constexpr uint32_t kVocabularies = 5;
   std::span<const uint32_t> cacheLengths;
   std::span<const ops::DraftTreeLane> lanes;
   std::array<uint8_t, ExecutionLimits::maximumBatchWidth> order{};
@@ -327,6 +327,11 @@ public:
   // agent cycles drafted 93-100% of theirs over the subset.
   [[nodiscard]] static bool proposesFrom(ops::DraftVocabulary vocabulary, std::span<const uint32_t> tokens,
                                          uint32_t anchor);
+  // Ordered nested draft vocabularies from narrowest to whole for `subset` and
+  // `narrowSubset`, automatically inserting tile-aligned 32K/intermediate prefix
+  // tiers on large BPE vocabularies while keeping every increment within `subset`.
+  [[nodiscard]] static std::vector<ops::DraftVocabulary>
+  vocabularyTiers(ops::DraftVocabulary subset, ops::DraftVocabulary narrowSubset = {});
   // The step of lanes of `cacheLengths` and the trees `lanes` whose tokens
   // before their anchors are `tokens`, each over the narrowest of this
   // draft's vocabularies its own tokens lie in (proposesFrom).

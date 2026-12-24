@@ -89,6 +89,21 @@ private:
   Match match_;
 };
 
+// Proposals extrapolated from structured arithmetic patterns at the tail of a
+// request's tokens: either three consecutive decimal counter fields separated
+// by an identical literal delimiter (when `digitTokens` holds the 10 decimal
+// digit IDs), or three consecutive periodic spans whose columns advance with a
+// constant signed stride (at least one column non-zero). Every proposed token
+// stays in [0, vocabularySize). Returns empty when no pattern matches.
+struct ArithmeticLookup final {
+  uint32_t matchLength = 0;
+  std::vector<uint32_t> tokens;
+};
+
+[[nodiscard]] ArithmeticLookup proposeArithmeticLookup(std::span<const uint32_t> tokens, uint32_t count,
+                                                       uint32_t vocabularySize,
+                                                       std::span<const uint32_t> digitTokens = {});
+
 // How a lookup token compares with the draft's candidates at its depth (the
 // selector's most likely tokens at that proposal position).
 enum class LookupAgreement : uint8_t {

@@ -530,29 +530,37 @@ template <class F, bool F32 = false> inline Coef<F> coefficient(CoefSource<F> sr
 // L request lanes of eight rows, one K partition (tg.y) of `splits`, into bf16 rows or, for the epilogue
 // GGUF_DECODE_FLOAT32, fp32 ones (gguf_decode_store). F32 widens the operands for Apple7/8, whose instances pass
 // their epilogue as a literal and say in Float32Out whether it is GGUF_DECODE_FLOAT32.
-template <class F, uint L, bool F32 = false, bool Float32Out = false>
+template <class F, uint L, bool F32 = false, bool Float32Out = false, bool InTgK4 = false>
 inline void decode(device const TableElem<F32> *table, device const float *sums, device uchar *w0,
                    device uchar *w1, device uchar *meta, device bfloat *out,
                    device coherent(device) float *partials, device atomic_uint *counters,
                    device const bfloat *aux, const GgufDecodeParams p, uint epilogue, uint2 tg, uint tid, uint sg,
                    uint lane, threadgroup const LutEntry<F, F32> *lut, threadgroup Coef<F> *coefs,
-                   threadgroup uint *arrival) {
+                   threadgroup uint *arrival, threadgroup float2 *reduce = nullptr) {
   typedef Shape<F, F32> S;
   typedef Coef<F> C;
   constexpr uint FG = 4 / S::CG;  // fragments per chain
   constexpr bool DirectCoef = kDirectCoef<F, F32>;
   constexpr bool GroupPipe = kGroupPipeline<F, F32>;
+  static_assert(!InTgK4 || F32, "in-threadgroup K4 reduction is Apple7/8 F32 only");
   const uint K = p.input_size, spans = K / GGUF_TABLE16_SPAN_INPUTS, groups = K / 32, splits = p.splits;
+  const uint global_splits = InTgK4 ? (splits >> 2) : splits;
+  const uint local_split = InTgK4 ? ((tg.y << 2) + sg) : tg.y;
   const ulong tileSums = table16_sums_per_tile(K);
   const uint units = spans / S::UnitSpans;
-  const uint u0 = tg.y * units / splits, u1 = (tg.y + 1) * units / splits;
+  const uint u0 = local_split * units / splits, u1 = (local_split + 1) * units / splits;
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
   const uint fm = l.fm, fn = l.fn, c = fn / 2;
-  const uint base = tg.x * GGUF_TILE_COLUMNS + sg * GGUF_REGISTER_COLUMNS, plane_tile = base / QUANT_TILE_ROWS,
-             plane_row = base % QUANT_TILE_ROWS;
+  const uint base =
+      InTgK4 ? (tg.x * GGUF_REGISTER_COLUMNS) : (tg.x * GGUF_TILE_COLUMNS + sg * GGUF_REGISTER_COLUMNS);
+  const uint plane_tile = base / QUANT_TILE_ROWS, plane_row = base % QUANT_TILE_ROWS;
   constexpr uint NC = GGUF_REGISTER_COLUMNS;
   threadgroup C *cu = coefs + sg * NC * S::J;
   if constexpr (DirectCoef) static_cast<void>(cu);
+  if constexpr (!InTgK4) {
+    static_cast<void>(reduce);
+    static_cast<void>(global_splits);
+  }
 
   // Weight streams: lane c reads chunk c of each group; a span's two groups
   // of one column are a plane tile of payloads apart.
@@ -864,7 +872,55 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
     }
   }
   }
-  if (splits > 1) {
+  if constexpr (InTgK4) {
+    // Wait for all 4 simdgroups to finish reading `coefs` (unioned with `reduce`).
+    if constexpr (!DirectCoef) threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+    for (uint r = 0; r < L; ++r) {
+      if (sg != 0) {
+        reduce[((sg - 1) * 2 + 0) * 32 + lane] = acc[r][0];
+        reduce[((sg - 1) * 2 + 1) * 32 + lane] = acc[r][1];
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sg == 0) {
+#pragma unroll
+        for (uint nf = 0; nf < 2; ++nf) {
+#pragma clang fp reassociate(off)
+          float2 total = acc[r][nf];
+          total += reduce[(0 * 2 + nf) * 32 + lane];
+          total += reduce[(1 * 2 + nf) * 32 + lane];
+          total += reduce[(2 * 2 + nf) * 32 + lane];
+          acc[r][nf] = total;
+        }
+      }
+      if (r + 1 < L) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (sg != 0) return;
+    if (global_splits > 1) {
+      const uint stride = p.out_stride;
+      device atomic_uint *counter = counters + (p.out_offset + base) / GGUF_REGISTER_COLUMNS;
+#pragma unroll
+      for (uint r = 0; r < L; ++r)
+#pragma unroll
+        for (uint nf = 0; nf < 2; ++nf) {
+          device coherent(device) float *slot =
+              partials + ((ulong(r) * global_splits + tg.y) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
+          slot[0] = acc[r][nf].x;
+          slot[stride] = acc[r][nf].y;
+        }
+      if (!split_arrive_last_simdgroup(counter, global_splits, lane)) return;
+#pragma unroll
+      for (uint r = 0; r < L; ++r)
+#pragma unroll
+        for (uint nf = 0; nf < 2; ++nf)
+          acc[r][nf] = split_sum(acc[r][nf], tg.y, global_splits, [&](uint s) {
+            device coherent(device) float *slot =
+                partials + ((ulong(r) * global_splits + s) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
+            return float2(slot[0], slot[stride]);
+          });
+      split_release(counter, lane);
+    }
+  } else if (splits > 1) {
     // Partials [lane][split][8 rows][destination columns], one counter per
     // tile of destination columns: the segments of a projection never share them.
     const uint stride = p.out_stride;
@@ -1283,12 +1339,25 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
             }
           }
         }
-#pragma unroll
-        for (uint j = 0; j < G; ++j) {
-          if (s0 + j < splits) {
+        if (p.spread != 0u) {
 #pragma clang fp reassociate(off)
-            tg_acc += vg[j];
-            tu_acc += vu[j];
+          float2 gg = vg[0], uu = vu[0];
+          gg += vg[1];
+          gg += vg[2];
+          gg += vg[3];
+          uu += vu[1];
+          uu += vu[2];
+          uu += vu[3];
+          tg_acc += gg;
+          tu_acc += uu;
+        } else {
+#pragma unroll
+          for (uint j = 0; j < G; ++j) {
+            if (s0 + j < splits) {
+#pragma clang fp reassociate(off)
+              tg_acc += vg[j];
+              tu_acc += vu[j];
+            }
           }
         }
       }
@@ -1382,9 +1451,31 @@ GGUF_SG_FORMAT(FmtQ4KUniform, q4ku)
     threadgroup gguf_sg::Coef<F> coefs[gguf_sg::kCoefs<F, true>];                                               \
     threadgroup uint arrival;                                                                                   \
     gguf_sg::lut_table<F, true>(lut, tid, GGUF_REGISTER_THREADS);                                               \
-    gguf_sg::decode<F, L, true, is_same_v<Out, float>>(table, sums, w0, w1, meta,                               \
-                                                       reinterpret_cast<device bfloat *>(out), partials, counters, \
-                                                       aux, p, EP, tg, tid, sg, lane, lut, coefs, &arrival);    \
+    gguf_sg::decode<F, L, true, is_same_v<Out, float>, false>(                                                  \
+        table, sums, w0, w1, meta, reinterpret_cast<device bfloat *>(out), partials, counters, aux, p, EP, tg,  \
+        tid, sg, lane, lut, coefs, &arrival);                                                                   \
+  }
+// Narrow Apple7/8 register decode with 4-way in-threadgroup K reduction (16 columns/TG,
+// zero global partials/atomics at S=4, 4x fewer global splits at S>=8).
+#define GGUF_SGF_K4_KERNEL(Name, F, L, EP, Out)                                                                 \
+  kernel void Name(device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],             \
+                   device uchar *w0 [[buffer(2)]], device uchar *w1 [[buffer(3)]],                              \
+                   device uchar *meta [[buffer(4)]], device Out *out [[buffer(5)]],                             \
+                   device coherent(device) float *partials [[buffer(6)]],                                       \
+                   device atomic_uint *counters [[buffer(7)]], device const bfloat *aux [[buffer(8)]],          \
+                   constant GgufDecodeParams &p [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],       \
+                   uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],        \
+                   uint lane [[thread_index_in_simdgroup]]) {                                                   \
+    threadgroup gguf_sg::LutEntry<F, true> lut[gguf_sg::kLutEntries<F, true>];                                  \
+    threadgroup union {                                                                                         \
+      gguf_sg::Coef<F> coefs[gguf_sg::kCoefs<F, true>];                                                         \
+      float2 reduce[3 * 2 * 32];                                                                                \
+    } shared;                                                                                                   \
+    threadgroup uint arrival;                                                                                   \
+    gguf_sg::lut_table<F, true>(lut, tid, GGUF_REGISTER_THREADS);                                               \
+    gguf_sg::decode<F, L, true, is_same_v<Out, float>, true>(                                                   \
+        table, sums, w0, w1, meta, reinterpret_cast<device bfloat *>(out), partials, counters, aux, p, EP, tg,  \
+        tid, sg, lane, lut, shared.coefs, &arrival, shared.reduce);                                             \
   }
 #define GGUF_SGF_GATE_UP_KERNEL(Name, F, L)                                                                     \
   kernel void Name(device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],             \
@@ -1405,7 +1496,11 @@ GGUF_SG_FORMAT(FmtQ4KUniform, q4ku)
   GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_a, F, L, GGUF_DECODE_PLAIN, bfloat)                              \
   GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_a_f32, F, L, GGUF_DECODE_FLOAT32, float)                         \
   GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_r, F, L, GGUF_DECODE_RESIDUAL, bfloat)                           \
-  GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_g, F, L, GGUF_DECODE_UP_WITH_GATE, bfloat)
+  GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_g, F, L, GGUF_DECODE_UP_WITH_GATE, bfloat)                       \
+  GGUF_SGF_K4_KERNEL(gguf_decode_sgf_k4_##f##_l##L##_a, F, L, GGUF_DECODE_PLAIN, bfloat)                        \
+  GGUF_SGF_K4_KERNEL(gguf_decode_sgf_k4_##f##_l##L##_a_f32, F, L, GGUF_DECODE_FLOAT32, float)                   \
+  GGUF_SGF_K4_KERNEL(gguf_decode_sgf_k4_##f##_l##L##_r, F, L, GGUF_DECODE_RESIDUAL, bfloat)                     \
+  GGUF_SGF_K4_KERNEL(gguf_decode_sgf_k4_##f##_l##L##_g, F, L, GGUF_DECODE_UP_WITH_GATE, bfloat)
 #define GGUF_SGF_LANES(F, f)                                                                                    \
   GGUF_SGF_EPILOGUES(F, f, 1) GGUF_SGF_EPILOGUES(F, f, 2) GGUF_SGF_EPILOGUES(F, f, 3) GGUF_SGF_EPILOGUES(F, f, 4) \
   GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l1_gu, F, 1) GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l2_gu, F, 2) \
@@ -1417,6 +1512,7 @@ GGUF_SGF_FORMAT(FmtQ4KUniform, q4ku)
 #undef GGUF_SGF_LANES
 #undef GGUF_SGF_EPILOGUES
 #undef GGUF_SGF_GATE_UP_KERNEL
+#undef GGUF_SGF_K4_KERNEL
 #undef GGUF_SGF_KERNEL
 
 // Fused projections (qkv|z|ab, q|k|v): up to three column segments of any
@@ -1490,16 +1586,47 @@ GGUF_SG_FUSED(4)
     device uchar *meta = s == 0 ? ma : s == 1 ? mb : mc;                                                          \
     const GgufDecodeParams q{p.input_size, p.splits, p.out_stride, p.offset[s], 0};                               \
     const uint2 local(tg.x - (s == 0 ? 0 : s == 1 ? t0 : t1), tg.y);                                              \
-    gguf_sg::decode<F, L, true>(table, sums, w0, w1, meta, out, partials, counters, nullptr, q, GGUF_DECODE_PLAIN, \
-                                local, tid, sg, lane, lut, coefs, &arrival);                                      \
+    gguf_sg::decode<F, L, true, false, false>(table, sums, w0, w1, meta, out, partials, counters, nullptr, q,     \
+                                              GGUF_DECODE_PLAIN, local, tid, sg, lane, lut, coefs, &arrival);     \
+  }
+#define GGUF_SGF_FUSED_K4_KERNEL(Name, F, L)                                                                      \
+  kernel void Name(device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],               \
+                   GGUF_SEGMENT(2, w0a, w1a, ma), GGUF_SEGMENT(5, w0b, w1b, mb),                                  \
+                   GGUF_SEGMENT(8, w0c, w1c, mc), device bfloat *out [[buffer(11)]],                              \
+                   device coherent(device) float *partials [[buffer(12)]],                                        \
+                   device atomic_uint *counters [[buffer(13)]], constant GgufDecodeFusedParams &p [[buffer(14)]], \
+                   uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],           \
+                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {         \
+    threadgroup gguf_sg::LutEntry<F, true> lut[gguf_sg::kLutEntries<F, true>];                                    \
+    threadgroup union {                                                                                           \
+      gguf_sg::Coef<F> coefs[gguf_sg::kCoefs<F, true>];                                                           \
+      float2 reduce[3 * 2 * 32];                                                                                  \
+    } shared;                                                                                                     \
+    threadgroup uint arrival;                                                                                     \
+    gguf_sg::lut_table<F, true>(lut, tid, GGUF_REGISTER_THREADS);                                                 \
+    const uint t0 = p.cols[0] / GGUF_REGISTER_COLUMNS, t1 = t0 + p.cols[1] / GGUF_REGISTER_COLUMNS;               \
+    const uint s = tg.x < t0 ? 0 : tg.x < t1 ? 1 : 2;                                                             \
+    device uchar *w0 = s == 0 ? w0a : s == 1 ? w0b : w0c;                                                         \
+    device uchar *w1 = s == 0 ? w1a : s == 1 ? w1b : w1c;                                                         \
+    device uchar *meta = s == 0 ? ma : s == 1 ? mb : mc;                                                          \
+    const GgufDecodeParams q{p.input_size, p.splits, p.out_stride, p.offset[s], 0};                               \
+    const uint2 local(tg.x - (s == 0 ? 0 : s == 1 ? t0 : t1), tg.y);                                              \
+    gguf_sg::decode<F, L, true, false, true>(table, sums, w0, w1, meta, out, partials, counters, nullptr, q,      \
+                                             GGUF_DECODE_PLAIN, local, tid, sg, lane, lut, shared.coefs,          \
+                                             &arrival, shared.reduce);                                            \
   }
 #define GGUF_SGF_FUSED(F, f)                                                                                      \
   GGUF_SGF_FUSED_KERNEL(gguf_decode_sgf_##f##_l1_fused, gguf_sg::F32Format<F>::type, 1)                           \
   GGUF_SGF_FUSED_KERNEL(gguf_decode_sgf_##f##_l2_fused, gguf_sg::F32Format<F>::type, 2)                           \
   GGUF_SGF_FUSED_KERNEL(gguf_decode_sgf_##f##_l3_fused, gguf_sg::F32Format<F>::type, 3)                           \
-  GGUF_SGF_FUSED_KERNEL(gguf_decode_sgf_##f##_l4_fused, gguf_sg::F32Format<F>::type, 4)
+  GGUF_SGF_FUSED_KERNEL(gguf_decode_sgf_##f##_l4_fused, gguf_sg::F32Format<F>::type, 4)                           \
+  GGUF_SGF_FUSED_K4_KERNEL(gguf_decode_sgf_k4_##f##_l1_fused, gguf_sg::F32Format<F>::type, 1)                     \
+  GGUF_SGF_FUSED_K4_KERNEL(gguf_decode_sgf_k4_##f##_l2_fused, gguf_sg::F32Format<F>::type, 2)                     \
+  GGUF_SGF_FUSED_K4_KERNEL(gguf_decode_sgf_k4_##f##_l3_fused, gguf_sg::F32Format<F>::type, 3)                     \
+  GGUF_SGF_FUSED_K4_KERNEL(gguf_decode_sgf_k4_##f##_l4_fused, gguf_sg::F32Format<F>::type, 4)
 QUANT_REGISTER_FORMATS(GGUF_SGF_FUSED)
 GGUF_SGF_FUSED(FmtQ4KUniform, q4ku)
 #undef GGUF_SGF_FUSED
+#undef GGUF_SGF_FUSED_K4_KERNEL
 #undef GGUF_SGF_FUSED_KERNEL
 #undef GGUF_SG_FUSED

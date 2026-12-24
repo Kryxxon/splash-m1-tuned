@@ -396,12 +396,20 @@ LinearScratchSize LinearPlan::scratchSize() const noexcept {
                                                   uint64_t{n / GGUF_COLUMN_COLUMNS} * sizeof(uint32_t)}
                               : LinearScratchSize{};
   }
-  // Register tile: the Table16 table and sums, and split, [lane][split][row]
-  // [column] partials and one counter per 64-column tile, which covers every
-  // lane.
+  // Narrow Apple7/8 register projections (N <= 2048, BF16 output, splits a
+  // multiple of 4) reduce 4 splits inside each 16-column threadgroup via
+  // gguf_decode_sgf_k4_* (zero global partials/counters at S=4; 4x fewer
+  // global splits at S>=8). Wider projections stay on 64-column threadgroups
+  // to preserve 4-simdgroup L1 activation reuse.
+  constexpr uint32_t kRegisterInTgK4MaxColumns = 2048;
   if (config_.tile == LinearTile::GgufRegister) {
-    const uint64_t rows = storageRows(), partitions = config_.oneGateUpPass ? 2 * config_.splits : config_.splits;
-    const uint64_t tileCols = config_.oneGateUpPass ? 32 : GGUF_TILE_COLUMNS;
+    const uint64_t rows = storageRows();
+    const bool inTgK4 = !config_.oneGateUpPass && config_.fp32Table && n <= kRegisterInTgK4MaxColumns &&
+                        config_.splits >= 4 && (config_.splits % 4 == 0);
+    const uint64_t partitions = config_.oneGateUpPass ? 2 * config_.splits
+                                : inTgK4              ? config_.splits / 4
+                                                      : config_.splits;
+    const uint64_t tileCols = config_.oneGateUpPass ? 32 : inTgK4 ? GGUF_REGISTER_COLUMNS : GGUF_TILE_COLUMNS;
     return {tableBytes(k, rows, table()), tableSumsBytes(table(), k, rows),
             partitions > 1 ? partitions * rows * n * sizeof(float) : 0,
             partitions > 1 ? uint64_t{n / tileCols} * sizeof(uint32_t) : 0};
@@ -862,10 +870,15 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
   if (b.prepared.layout != plan.table() || !b.prepared.source.sameView(b.input))
     graph.add(plan.table() == LinearInput::Table16F ? "decode_linear_gguf_prepare_f" : "decode_linear_gguf_prepare",
               {b.input, b.scratch.input, b.scratch.sums}, k, {k / 32, lanes, 1}, {128, 1, 1});
+  constexpr uint32_t kRegisterInTgK4MaxColumns = 2048;
+  const bool narrowK4 = mma() && n <= kRegisterInTgK4MaxColumns && config.splits >= 4 && (config.splits % 4 == 0);
+  const bool inTgK4 = narrowK4 && !config.oneGateUpPass;
+  const uint32_t globalSplits = inTgK4 ? config.splits / 4 : config.splits;
+  const uint32_t tileCols = inTgK4 ? GGUF_REGISTER_COLUMNS : GGUF_TILE_COLUMNS;
   const metal::DispatchSize grid{segmentColumns(p) / GGUF_TILE_COLUMNS, config.splits, 1};
   const std::string suffix = "_l" + std::to_string(lanes);
-  const std::string prefix = mma() ? "gguf_decode_sgf_" : "gguf_decode_sg_";
-  const auto [partials, counters] = splitScratch(b, config.splits);
+  const std::string prefix = mma() ? (inTgK4 ? "gguf_decode_sgf_k4_" : "gguf_decode_sgf_") : "gguf_decode_sg_";
+  const auto [partials, counters] = splitScratch(b, globalSplits);
   if (config.oneGateUpPass) {
     const std::vector<QuantizedSegment> &gates = gate->blocks().segments;
     if (!mma() || segments.size() != 1 || gates.size() != 1 ||
@@ -875,7 +888,7 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
     graph.add(prefix + u.name() + suffix + "_gu",
               {b.scratch.input, b.scratch.sums, g.plane0, g.plane1Slot(), g.meta, u.plane0, u.plane1Slot(), u.meta,
                b.output, partials, counters},
-              GgufDecodeParams{k, config.splits, n, u.columnOffset, 0},
+              GgufDecodeParams{k, config.splits, n, u.columnOffset, narrowK4 ? 1u : 0u},
               {u.outputSize / 32, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
     return;
   }
@@ -887,7 +900,7 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
                     : prefix + s.name() + suffix,
               {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, output, partials, counters, aux},
               GgufDecodeParams{k, config.splits, n, s.columnOffset, 0},
-              {s.outputSize / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
+              {s.outputSize / tileCols, globalSplits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
     if (!mma()) specializeEpilogue(graph, epilogue, plan.destination());
   };
   // The fused kernel writes bf16, as the staged tile's: fp32 rows of several
@@ -911,7 +924,7 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
         const GgufDecodeFusedParams params = decodeFusedSegments(plan, group, groupBindings);
         groupBindings.insert(groupBindings.end(), {b.output, partials, counters});
         graph.add(prefix + group.front()->name() + suffix + "_fused", std::move(groupBindings), params,
-                  {groupCols / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
+                  {groupCols / tileCols, globalSplits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
       };
       std::vector<bool> emitted(segments.size(), false);
       for (size_t i = 0; i < segments.size(); ++i) {

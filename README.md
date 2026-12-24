@@ -2,7 +2,7 @@
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-A performance-tuned fork of [`paperniuk/splash`](https://github.com/paperniuk/splash) — the unofficial Apple Silicon M1/M2 (Apple7/Apple8) port of [Inco's Splash](https://github.com/incoai/splash) — focused on GGUF `Q4_K`/`Q6_K` decode, prefill, and Muse Glimmer 1.5 30B throughput on M1-series Macs (specifically profiled on a **24-core M1 Max**).
+A performance-tuned fork of [`paperniuk/splash`](https://github.com/paperniuk/splash) — the unofficial Apple Silicon M1/M2 (Apple7/Apple8) port of [Inco's Splash](https://github.com/incoai/splash) — focused on GGUF `Q4_K`/`Q6_K`/`AF4G64` decode, prefill, and speculative drafting throughput across supported models on M1-series Macs (profiled on a **24-core M1 Max**).
 
 **On an M3 or newer, use official Splash:** `brew install incoai/tap/splash`. Nothing here is faster on M3+.
 
@@ -10,13 +10,15 @@ A performance-tuned fork of [`paperniuk/splash`](https://github.com/paperniuk/sp
 
 ## What's changed over `paperniuk/splash` (`m1` / `1.9.1-m1`)
 
-Built on top of `paperniuk/splash` (`b0390f3f`) with the following Apple7/8 kernel, calibration, and model optimizations:
+Built on top of `paperniuk/splash` (`b0390f3f`) with the following Apple7/8 kernel, calibration, and runtime optimizations:
 
+- **In-threadgroup K4 reduction for narrow projections (`linear_gguf_sgmatrix.metal`, `LinearGguf.cpp`)**: Added compile-time `gguf_decode_sgf_k4_*` kernels (`16` columns/TG, 4 simdgroups splitting `K` and reducing in threadgroup SRAM unioned with `coefs`) for narrow Apple7/8 register projections (`N <= 2048`), eliminating global Split-K partials and atomic barriers at `S=4` and cutting global splits by `4×` at `S>=8` across all models while keeping `64`-column L1 activation reuse intact on wider matrices.
 - **`nibble_subnormal` 4-bit GGUF decode (`linear_gguf_sgmatrix.metal`)**: Replaced per-pair shift/OR `nibble_operand` unpacking for 4-bit single-plane formats (`Q4_K`, `q4ku`, `Q4_1`, `Q4_0`, `AF4G32`) with subnormal float closing (`code * 2^-24` scaled by `2^24 * s, m`), matching `AF4G64` and `gguf_linear_mma.metal`.
 - **4-bit decode pipeline tuning (`linear_gguf_sgmatrix.metal`)**: Kept `WeightStream` (`kGroupPipeline`) for `IQ3_S`/`IQ3_XXS` while disabling it on 4-bit formats, avoiding a `+16.5%` single-lane (`R8`) `Q4_K` regression on 24-core M1 Max.
 - **Apple7 split-K register-tier calibration (`KernelCalibration.hpp`)**: Added `kApple7RegisterTiers` for Apple7/8 GGUF register projections instead of reusing M3 Max tiers (adjusts split counts for attention Q/Gate/K, O, and V projections while keeping Gate+Up and FFN Down optimal).
 - **Prefill `MmaK4Meta` + nibble pair-table (`gguf_mma_tile.h`, `gguf_linear_mma.metal`)**: Enabled `Codes=true` in `gguf_prefill_mma` and `gguf_prefill_mma_split` so `Q4_K` prefill unpacks the 12-byte scale header once per superblock and uses the nibble pair-table path, alongside meta-header prefetching and faster `IQ3_XXS` staged dequant.
-- **Two-tier zero-copy draft vocabulary for Muse Glimmer 1.5 30B (`MuseGlimmer.hpp`)**: Added adaptive draft-head slicing over Muse Glimmer's frequency-ordered BPE vocabulary (`106,496` rows wide / `49,152` rows narrow including the `2,048` special tokens in `[200000, 202048)`), cutting the `Q6_K` draft head R8 projection from `6.16 ms` to `1.49 ms` (−75.8%).
+- **Multi-tier self-adapting draft vocabulary starting at 32K (`DFlashDraft.cpp`, `Sampling.h`, `MuseGlimmer.hpp`)**: Extended DFlash2 draft heads from 3 to up to 5 nested zero-copy prefix+tail tiers automatically generated on large BPE vocabularies (Qwen `33K → 66K → 96K → 149K → 248K`, Muse Glimmer `35K → 49K → 78K → 106K → 202K`), widening smoothly on rare tokens and shrinking back over Splash's 64-token rolling window.
+- **Counter & periodic-stride prompt lookup (`LookupProposals.cpp`, `Runtime.cpp`)**: Extended prompt lookup beyond verbatim n-gram copies to extrapolate periodic arithmetic progressions and multi-digit decimal counter carries across all models.
 - **Additional Apple7/8 decode & attention improvements**: Single-command-buffer decode steps, one-pass Gate+Up splits and mixed-format QKV fusion, uniform `Q4_K`/IQ3 decode kernels, and fused normalization / NoPE QKV prep / register paged-attention optimizations.
 
 ---
@@ -27,17 +29,19 @@ Measured on a **24-core Apple M1 Max** running Muse Glimmer 1.5 30B (`Q4_K_M` GG
 
 | Metric | `paperniuk/splash` (`b0390f3f`) | `splash-m1-tuned` | Delta |
 |---|---:|---:|---:|
-| ANE startup calibration | 116.7 s (3 refusals, 0.56 share) | **69.6 s** (0 refusals, 0.64 share) | **−40.4%** |
-| Warmup decode: 1 lane `2:8` | 125.44 ms | **119.66 ms** | **−4.6%** |
-| Warmup decode: 1 lane `8:8` | 134.97 ms | **121.08 ms** | **−10.3%** |
-| Warmup decode: 1 lane `16:16` | 212.55 ms | **205.57 ms** | **−3.3%** |
-| Warmup decode: 4 lanes `32:8` | 417.59 ms | **398.46 ms** | **−4.6%** |
-| Warmup decode: 4 lanes `64:16` | 736.70 ms | **704.98 ms** | **−4.3%** |
-| Cold prefill (`624` tok, own prefill) | 4,049.6 ms | **3,961.3 ms** | **−2.2%** |
-| Cold prefill (`7,920` tok, own prefill) | 47,602.0 ms | **42,764.4 ms** | **−10.2%** |
-| Real-world decode (`8K–10.4K` ctx, uncontended) | ~158 ms/cycle | **~149.5 ms/cycle** | **−5.4% ms/cycle (+5.7% tok/s)** |
+| ANE startup calibration | 116.7 s (3 refusals, 0.56 share) | **73.9 s** (0 refusals, 0.64 share) | **−36.7%** |
+| Warmup decode: 1 lane `2:8` | 125.44 ms | **118.41 ms** | **−5.6%** |
+| Warmup decode: 1 lane `8:8` | 134.97 ms | **120.55 ms** | **−10.7%** |
+| Warmup decode: 1 lane `16:16` | 212.55 ms | **197.55 ms** | **−7.1%** |
+| Warmup decode: 2 lanes `32:16` | 390.98 ms | **373.27 ms** | **−4.5%** |
+| Warmup decode: 3 lanes `32:16` | 401.58 ms | **382.06 ms** | **−4.9%** |
+| Warmup decode: 4 lanes `32:8` | 417.59 ms | **391.05 ms** | **−6.4%** |
+| Warmup decode: 4 lanes `64:16` | 736.70 ms | **703.43 ms** | **−4.5%** |
+| Cold prefill (`624` tok, own prefill) | 4,049.6 ms | **3,856.2 ms** | **−4.8%** |
+| Cold prefill (`7,920` tok, own prefill) | 47,602.0 ms | **39,765.8 ms** | **−16.5%** |
+| Real-world decode (`8K–10K` ctx, uncontended) | ~158 ms/cycle | **~147–149 ms/cycle** | **−6.3% ms/cycle (+6.7% tok/s)** |
 
-*(Single-machine end-to-end runs; real-world tok/s varies with speculative draft acceptance, reaching up to `42.8 tok/s` at `6.5 tok/cycle` on 10.3K context.)*
+*(Single-machine end-to-end runs; holds `154–157 ms/cycle` (`35–39 tok/s`) all the way out to 22K context, with single-request peaks up to `42.8 tok/s` at `6.5 tok/cycle`.)*
 
 ---
 

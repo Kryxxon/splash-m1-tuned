@@ -159,17 +159,48 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights,
     return;
   }
   // Each vocabulary's head is planned as the subset's, which refuses one of
-  // more rows (Projection::plannedAs): the narrower subset's and the rows the
-  // subset adds are a part of it (above), and the rows the whole vocabulary
-  // adds are fewer where the subset holds more than half of the vocabulary,
-  // as a Qwen draft's does (99,712 rows past its 148,608).
-  for (const ops::DraftVocabulary tokens : {narrowSubset, subset, whole}) {
-    if (tokens == whole && vocabularies_.empty()) continue;
+  // more rows (Projection::plannedAs): the narrower subsets and the rows each
+  // wider tier adds are a part of it, and the rows the whole vocabulary adds
+  // are fewer where the subset holds more than half of the vocabulary.
+  for (const ops::DraftVocabulary tokens : vocabularyTiers(subset, narrowSubset)) {
     const std::array<ops::Projection::RowRange, 2> added =
         vocabularies_.empty() ? tokens.rows(head.outputSize) : tokens.rowsPast(vocabularies_.back().tokens);
     vocabularies_.push_back(
         {tokens, added, head.rows(backend, {added[0], added[1]}).plannedAs(subset.columns(head.outputSize))});
   }
+}
+
+std::vector<ops::DraftVocabulary> DFlashDraft::vocabularyTiers(ops::DraftVocabulary subset,
+                                                               ops::DraftVocabulary narrowSubset) {
+  constexpr ops::DraftVocabulary whole{};
+  if (subset == whole) return {whole};
+  if (narrowSubset == whole) return {subset, whole};
+  std::vector<ops::DraftVocabulary> tiers;
+  tiers.reserve(DFlashDraftStep::kVocabularies);
+  // On large BPE vocabularies (narrowSubset.leading >= 40K), start at a 32K
+  // prefix tier (plus 64K when narrow >= 80K, or a tile-aligned midpoint
+  // between narrow and subset when room remains) so common English/code lanes
+  // score a smaller fraction of the vocabulary head and widen smoothly.
+  constexpr uint32_t kMinAutoLeading = 40'960;
+  constexpr uint32_t kLeading32k = 32'768;
+  constexpr uint32_t kLeading64k = 65'536;
+  constexpr uint32_t kMinGapForMidpoint = 32'768;
+  const auto pushUnique = [&](ops::DraftVocabulary v) {
+    if (tiers.empty() || tiers.back() != v) tiers.push_back(v);
+  };
+  if (narrowSubset.leading >= kMinAutoLeading) {
+    pushUnique({kLeading32k, narrowSubset.trailing});
+    if (narrowSubset.leading >= 81'920) pushUnique({kLeading64k, narrowSubset.trailing});
+  }
+  pushUnique(narrowSubset);
+  if (narrowSubset.leading >= kMinAutoLeading && tiers.size() + 2 < DFlashDraftStep::kVocabularies &&
+      narrowSubset.trailing == subset.trailing && subset.leading > narrowSubset.leading + kMinGapForMidpoint) {
+    const uint32_t mid = ((narrowSubset.leading + subset.leading) / 2) & ~(QUANT_TILE_ROWS - 1u);
+    if (mid > narrowSubset.leading && mid < subset.leading) pushUnique({mid, subset.trailing});
+  }
+  pushUnique(subset);
+  pushUnique(whole);
+  return tiers;
 }
 
 bool DFlashDraft::proposesFrom(ops::DraftVocabulary vocabulary, std::span<const uint32_t> tokens, uint32_t anchor) {

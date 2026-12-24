@@ -3079,10 +3079,17 @@ struct Runtime::Impl {
     const LookupIndex &index = entry.lookup;
     if (index.tokens().size() != entry.tokens.size() + 1 || index.tokens().back() != *entry.pendingToken)
       throw std::logic_error("a lookup index does not hold its request's tokens");
-    const std::span<const uint32_t> chain = index.proposals(std::min(depth, SPLASH_TREE_CHAIN_TOKENS));
+    const uint32_t limit = std::min(depth, SPLASH_TREE_CHAIN_TOKENS);
+    const std::span<const uint32_t> trieChain = index.proposals(limit);
+    const uint32_t trieLength = index.match().length;
+    const ArithmeticLookup arithmetic =
+        proposeArithmeticLookup(index.tokens(), limit, geometry.target.vocabularySize);
+    const bool useArithmetic =
+        !arithmetic.tokens.empty() && (trieChain.empty() || arithmetic.matchLength > trieLength);
+    const std::span<const uint32_t> chain = useArithmetic ? std::span<const uint32_t>(arithmetic.tokens) : trieChain;
     if (chain.empty())
       return {};
-    const uint32_t length = index.match().length;
+    const uint32_t length = useArithmetic ? arithmetic.matchLength : trieLength;
     const bool samples = samplingEnabled(entry);
     auto *tokens = contents<uint32_t>(decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens");
     auto *rates = contents<float>(decodeArena->get(lane, DecodeTensor::ChainRates), "chain rates");
