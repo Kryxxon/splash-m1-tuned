@@ -57,6 +57,17 @@ struct SparseRowStoreOptions;
 
 // Muse Glimmer's layers.
 inline constexpr uint32_t kMuseGlimmerLayers = 52;
+// Two-tier adaptive draft vocabulary over Muse Glimmer's 202,048-token GPT-2
+// BPE vocabulary (tokens 0..199,999 in merge-frequency order; all 2,048 special
+// tokens in [200,000, 202,048), exact multiples of QUANT_TILE_ROWS = 64):
+// - Narrow subset (49,152 rows = 48K, 24.3% of output.weight, 768 tiles = 32/core
+//   on 24 cores): cuts Q6_K draft head latency at R8 from 6.16 ms to 1.49 ms
+//   (-75.8%) while a lane's last 64 tokens stay within the top 47,104 BPE
+//   tokens + all special tokens.
+// - Wider subset (106,496 rows = 52.7% of output.weight, > 50% so whole's
+//   remainder 95,552 fits plannedAs): fallback before widening to full vocab.
+inline constexpr ops::DraftVocabulary kMuseGlimmerDraftVocabulary{104'448, 200'000};
+inline constexpr ops::DraftVocabulary kMuseGlimmerNarrowDraftVocabulary{47'104, 200'000};
 // Its sliding layers, a bit per layer (every layer attends): all but every
 // fourth (3, 7, ..., 51), which attend every key, without RoPE.
 inline constexpr uint64_t kMuseGlimmerSlidingLayers = [] {
@@ -123,6 +134,8 @@ struct MuseGlimmerLayout final : QwenHybridLayout {
                           .rmsEpsilon = SPLASH_RMS_EPSILON_E5,
                           .maskToken = 201818,
                           .stopTokens = {200001, 200008},
+                          .draftVocabulary = kMuseGlimmerDraftVocabulary,
+                          .narrowDraftVocabulary = kMuseGlimmerNarrowDraftVocabulary,
                           .logitSoftcap = 20.0F,
                           .draftSoftcap = false,
                           .ffnKind = QwenFfnKind::Dense,

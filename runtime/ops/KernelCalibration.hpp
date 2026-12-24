@@ -831,13 +831,22 @@ inline constexpr WaveLaw kApple7AffineRegisterLaw{
     .partitionInputs = 1024,
     .maximumSplits = 16};
 
+// Apple7/8's register tile over non-affine GGUFs: lowering the 32-TG/core
+// partition floor from 1024 to 512 inputs and the 16-split floor from 512 to
+// 256 inputs lets mid-width projections at K = 4096..6656 (Muse Glimmer's
+// 8448x6656 fused QKV and 6656x4096 output) take S=8 instead of S=4 (-2 to
+// -6.7% on 24-core M1 Max), and narrow 4-tile projections (256x6656 attn_v)
+// take S=16 instead of S=8 (-11 to -21.5%), while keeping Gate+Up (S=2),
+// ffn_down (S=8), and output.weight (S=1) at their fastest splits.
+inline constexpr SplitTier kApple7RegisterTiers[] = {{4, 256}, {32, 512}, {3, 256, 16}};
+
 // Apple7/8 decode on the register tile's F32 instances wherever every format
 // takes it: the MMA tile's per-element dequantization through threadgroup
 // memory bounds MLX 4-bit decode there. Other plans of up to 32 rows run
 // the staged MMA tile of their rows (kMaximumMmaStagedRows), longer ones the
 // 64-row MMA prefill tile.
 inline constexpr ProjectionCalibration kApple7Projection{
-    .registerSplits = TierLaw{kRegisterTiers},
+    .registerSplits = TierLaw{kApple7RegisterTiers},
     .stagedSplits = TierLaw{kMmaTiers, 2},
     .decodeRegister = {{{
         {kAlways, kAlways, kAlways, kAlways},

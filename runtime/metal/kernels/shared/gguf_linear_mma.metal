@@ -106,15 +106,15 @@ template <class F, GgufEpilogue Ep, class Out = bfloat>
 inline void gguf_prefill_mma(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
                              device Out *output, device bfloat *aux, constant GgufPrefillMmaParams &p, uint2 group,
                              uint simd_lane, uint simd_group, threadgroup half *stage, threadgroup half2 *tl) {
-  quant_pair_table<F>(tl, simd_group * 32 + simd_lane, kPrefillThreads);
+  mma_pair_table<F, true>(tl, simd_group * 32 + simd_lane, kPrefillThreads);
   const uint stride = p.out_stride;
   const uint first = group.x * kPrefillRows, rows = p.rows > first ? p.rows - first : 0;
   const uint origin = group.y * GGUF_TILE_COLUMNS;
   const ulong tile = ulong(first) * stride + p.out_offset + origin;
   device Out *out = output + tile;
   device bfloat *in = Ep == EpNone ? aux : aux + tile;
-  prefill_tile<F>(input + ulong(first) * p.input_size, w0, w1, meta, p.input_size, origin, rows, stage, tl, simd_lane,
-                  simd_group, [&](uint row, uint column, float v) {
+  prefill_tile<F, true>(input + ulong(first) * p.input_size, w0, w1, meta, p.input_size, origin, rows, stage, tl,
+                        simd_lane, simd_group, [&](uint row, uint column, float v) {
                     const uint o = row * stride + column;
                     out[o] = gguf_epilogue<Ep, Out>(v, in, o);
                   });
@@ -126,7 +126,7 @@ inline void gguf_prefill_mma(device bfloat *input, device uchar *w0, device ucha
   uint2 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],                      \
       uint simd_group [[simdgroup_index_in_threadgroup]]
 #define GGUF_PREFILL_MMA_TABLES(F)                                                                                 \
-  threadgroup half2 tl[F::Kind == QuantCodebook ? kQuantPairTableEntries : 1];                                     \
+  threadgroup half2 tl[(F::Kind == QuantCodebook || kNibbleCodes<F>) ? kQuantPairTableEntries : 1];                \
   threadgroup half stage[2 * kPrefillStage]
 #define GGUF_PREFILL_MMA(F, f, suffix, Out)                                                                        \
   kernel void gguf_prefill_mma_##f##_##suffix(GGUF_PREFILL_MMA_BUFFERS(Out),                                       \
@@ -180,7 +180,7 @@ inline void gguf_prefill_mma_split(device bfloat *input, device uchar *w0, devic
                                    constant GgufPrefillSplitParams &sp, uint3 group, uint simd_lane,
                                    uint simd_group, threadgroup half *stage, threadgroup half2 *tl,
                                    threadgroup uint *arrival) {
-  quant_pair_table<F>(tl, simd_group * 32 + simd_lane, kPrefillThreads);
+  mma_pair_table<F, true>(tl, simd_group * 32 + simd_lane, kPrefillThreads);
   constant GgufPrefillMmaParams &p = sp.prefill;
   const uint stride = p.out_stride, first = group.x * kPrefillRows, rows = p.rows > first ? p.rows - first : 0;
   const uint origin = group.y * GGUF_TILE_COLUMNS;
@@ -188,8 +188,8 @@ inline void gguf_prefill_mma_split(device bfloat *input, device uchar *w0, devic
   const ulong tile_index = ulong(group.x) * col_tiles + p.out_offset / GGUF_TILE_COLUMNS + group.y;
   device coherent(device) float *tile_partials =
       partials + tile_index * ulong(sp.splits) * (kPrefillRows * GGUF_TILE_COLUMNS);
-  prefill_tile_split<F>(input + ulong(first) * p.input_size, w0, w1, meta, p.input_size, origin, rows, sp.splits,
-                        group.z, tile_partials, counters + tile_index, stage, tl, arrival, simd_lane, simd_group,
+  prefill_tile_split<F, true>(input + ulong(first) * p.input_size, w0, w1, meta, p.input_size, origin, rows, sp.splits,
+                              group.z, tile_partials, counters + tile_index, stage, tl, arrival, simd_lane, simd_group,
                         [&](uint row, uint column, float v) {
                           const ulong o = ulong(first + row) * stride + p.out_offset + origin + column;
                           output[o] = gguf_epilogue<Ep, Out>(v, aux, o);

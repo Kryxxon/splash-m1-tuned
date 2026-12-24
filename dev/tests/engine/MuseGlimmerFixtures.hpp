@@ -28,6 +28,8 @@ inline model::MuseGlimmerLayout museGlimmerLayout(uint32_t hidden, uint32_t voca
   layout.unrotatedLayers = 0b1000;
   layout.maskToken = vocabulary - 3;
   layout.stopTokens = {vocabulary - 2, vocabulary - 1};
+  layout.draftVocabulary = {};
+  layout.narrowDraftVocabulary = {};
   layout.intermediateSize = intermediate;
   return layout;
 }

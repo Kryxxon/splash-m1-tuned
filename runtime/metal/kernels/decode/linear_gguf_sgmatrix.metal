@@ -327,6 +327,9 @@ template <> struct CenteredChunk<FmtQ3K> {
   static half2 operand(uint2 chunk, uint f) { return q3_operand(chunk, f); }
 };
 
+// 4-bit NibbleChunk formats (one weight plane, Chunk = uint) use nibble_subnormal (code * 2^-24) on Apple7/8,
+// avoiding nibble_operand's OR and f=0 shift and closing directly with (2^24 * s, m).
+template <class F> constant constexpr bool kNibbleSubnormalChunk = NibbleChunk<F>::value && F::P1 == 0;
 // Whether the F32 loops interleave the MMA chains of a simdgroup's two column fragments at L lanes: at one or two lanes
 // every 1-chain format (plenty of register headroom), and at three or four lanes single-plane formats (F::P1 == 0) so
 // two-plane formats (Q5_K, IQ3_XXS) keep their register footprint below Apple7's occupancy step.
@@ -349,20 +352,12 @@ constant constexpr uint kCoefFloat2s = kCoefs<FmtQ4K>;
 QUANT_REGISTER_FORMATS(GGUF_SG_COEF_BYTES)
 #undef GGUF_SG_COEF_BYTES
 
-// Formats whose F::loadChunk is a single pure device uint load (no dependent ALU) so the next 32-input group's
-// weights can be prefetched into registers right before the current group's L*8 MMAs without stalling or increasing
-// peak live chunk registers (2 chunks live instead of cur[2][2]'s 4).
+// Formats whose F::loadChunk benefits from group-level prefetching on Apple7/8 without crossing a register
+// occupancy cliff. On 4-bit formats (Q4_K, AF4G64, etc.) keeping prefetched chunks and incremented pointers live
+// across the MMA loop regressed Q4_K by 9-16.7% at L=1..3 and AF4G64 by 4.1% at L=1 on M1 Max, so only IQ3_S
+// and IQ3_XXS (whose LUT/sign decode hides behind payload loads) use kGroupPipeline.
 template <class F> struct PureChunkLoad { static constexpr constant bool value = false; };
 template <> struct PureChunkLoad<FmtIQ3S> { static constexpr constant bool value = true; };
-template <> struct PureChunkLoad<FmtQ4K> { static constexpr constant bool value = true; };
-template <> struct PureChunkLoad<FmtQ4KUniform> { static constexpr constant bool value = true; };
-template <> struct PureChunkLoad<FmtQ41> { static constexpr constant bool value = true; };
-template <> struct PureChunkLoad<ZeroAsMin<FmtQ40>> { static constexpr constant bool value = true; };
-template <> struct PureChunkLoad<FmtAF4G32> { static constexpr constant bool value = true; };
-template <> struct PureChunkLoad<FmtAF4G64> { static constexpr constant bool value = true; };
-template <> struct PureChunkLoad<FmtAF4G128> { static constexpr constant bool value = true; };
-template <> struct PureChunkLoad<FmtIQ4XS> { static constexpr constant bool value = true; };
-template <> struct PureChunkLoad<FmtIQ4NL> { static constexpr constant bool value = true; };
 // IQ3_XXS separates its pure device Payload load (uint2 + uint) from kQuantSigns7 decoding so loads overlap MMAs.
 template <class F> struct RawPayloadPrefetch { static constexpr constant bool value = false; };
 template <> struct RawPayloadPrefetch<IQ3XXSSignTable> { static constexpr constant bool value = true; };
@@ -524,7 +519,8 @@ template <class F, bool F32 = false> inline Coef<F> coefficient(CoefSource<F> sr
   if constexpr (F::ScaleInChunk) k = F::coef(src.meta, src.chunk);
   else k = F::coef(src.meta, ushort(g % F::MetaGroups));
   const float s = h ? k.s.y : k.s.x, m = h ? k.m.y : k.m.x;
-  if constexpr (S::HasMin && S::Seeded) return float2(s, m * (-1.0f / kZeroPointOffset));
+  if constexpr (F32 && kNibbleSubnormalChunk<F>) return float2(16777216.0f * s, m);
+  else if constexpr (S::HasMin && S::Seeded) return float2(s, m * (-1.0f / kZeroPointOffset));
   else if constexpr (S::HasMin && S::Wide) return float2(s, m);
   else if constexpr (S::HasMin) return float2(s, fma(-128.0f, s, m));
   else return s;
@@ -659,7 +655,7 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
         for (uint nf = 0; nf < 2; ++nf) {
           const ulong ma = (ulong(plane_tile) * meta_units + u) * QUANT_TILE_ROWS + plane_row + nf * 8 + fm;
           const float2 hdr = F::loadMeta(meta + ma * F::MetaBytes);
-          direct_m[nf] = float2(64.0f * hdr.x, fma(64.0f, hdr.x, fma(-128.0f, hdr.x, hdr.y)));
+          direct_m[nf] = float2(16777216.0f * hdr.x, hdr.y);
         }
       }
     } else {
@@ -686,7 +682,8 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
           // The F32 per-32 nibble chains' epilogue factors, 64 s and m - 64 s (code = 64 (operand - 1)), once per
           // coefficient rather than per chain: on an M2 Max, 1-2% off Q4_K's, Q4_0's and Q5_K's 27B projections at one to
           // three lanes (Q4_K and Q4_0 0.3% more at four).
-          if constexpr (F32 && NibbleChunk<F>::value) k = float2(64 * k.x, fma(64.0f, k.x, k.y));
+          if constexpr (F32 && NibbleChunk<F>::value && !kNibbleSubnormalChunk<F>)
+            k = float2(64 * k.x, fma(64.0f, k.x, k.y));
           // The centered chains' Scale s.
           if constexpr (F32 && CenteredChunk<F>::value) k = CenteredChunk<F>::Scale * k;
           if constexpr (F32) cu[JS * (e / NC) * NC + e % NC] = k;
@@ -781,7 +778,8 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
           } else {
 #pragma unroll
             for (uint f = 0; f < 4; ++f) {
-              if constexpr (nibbles) a[nf][f] = nibble_operand(ch, f);
+              if constexpr (F32 && kNibbleSubnormalChunk<F>) a[nf][f] = nibble_subnormal(ch, f);
+              else if constexpr (nibbles) a[nf][f] = nibble_operand(ch, f);
               else if constexpr (centered) a[nf][f] = CenteredChunk<F>::operand(ch, f);
               else if constexpr (F32) a[nf][f] = operand_f32<F>(ch, f, lut);
               else a[nf][f] = operand<F>(ch, f, lut);
@@ -1046,8 +1044,8 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
         const ulong ma = ((ulong(plane_tile) * meta_units + u) * QUANT_TILE_ROWS + plane_row + fm) * F::MetaBytes;
         const float2 hg = F::loadMeta(gm + ma);
         const float2 hu = F::loadMeta(um + ma);
-        direct_m[0] = float2(64.0f * hg.x, fma(64.0f, hg.x, fma(-128.0f, hg.x, hg.y)));
-        direct_m[1] = float2(64.0f * hu.x, fma(64.0f, hu.x, fma(-128.0f, hu.x, hu.y)));
+        direct_m[0] = float2(16777216.0f * hg.x, hg.y);
+        direct_m[1] = float2(16777216.0f * hu.x, hu.y);
       }
     } else {
       static_cast<void>(direct_m);
@@ -1072,7 +1070,8 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
         const uint e = lane + 32 * i;
         if (e < NC * S::J / JS) {
           C k = coefficient<F, F32>(src[i], u, JS * (e / NC));
-          if constexpr (F32 && NibbleChunk<F>::value) k = float2(64 * k.x, fma(64.0f, k.x, k.y));
+          if constexpr (F32 && NibbleChunk<F>::value && !kNibbleSubnormalChunk<F>)
+            k = float2(64 * k.x, fma(64.0f, k.x, k.y));
           if constexpr (F32 && CenteredChunk<F>::value) k = CenteredChunk<F>::Scale * k;
           cu[JS * (e / NC) * NC + e % NC] = k;
         }
@@ -1163,7 +1162,8 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
           } else {
 #pragma unroll
             for (uint f = 0; f < 4; ++f) {
-              if constexpr (nibbles) a[nf][f] = nibble_operand(ch, f);
+              if constexpr (F32 && kNibbleSubnormalChunk<F>) a[nf][f] = nibble_subnormal(ch, f);
+              else if constexpr (nibbles) a[nf][f] = nibble_operand(ch, f);
               else if constexpr (centered) a[nf][f] = CenteredChunk<F>::operand(ch, f);
               else if constexpr (F32) a[nf][f] = operand_f32<F>(ch, f, lut);
               else a[nf][f] = operand<F>(ch, f, lut);
